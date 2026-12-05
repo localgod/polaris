@@ -12,7 +12,7 @@
       :loading="loading"
       :on-select="onSelect"
       class="flex-1"
-      @update:sorting="(value: SortingState) => emit('update:sorting', value)"
+      @update:sorting="(value: SortingState | undefined) => emit('update:sorting', value ?? [])"
     >
       <template v-if="$slots.empty" #empty>
         <slot name="empty" />

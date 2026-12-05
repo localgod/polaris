@@ -62,13 +62,13 @@ export function parseGitHubRepo(input: string): { owner: string; repo: string } 
   // Handle owner/repo shorthand
   const shorthand = input.match(/^([^/]+)\/([^/]+)$/)
   if (shorthand) {
-    return { owner: shorthand[1], repo: shorthand[2] }
+    return { owner: shorthand[1]!, repo: shorthand[2]! }
   }
 
   // Handle full URL
   const urlMatch = input.match(/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?(?:\/.*)?$/)
   if (urlMatch) {
-    return { owner: urlMatch[1], repo: urlMatch[2] }
+    return { owner: urlMatch[1]!, repo: urlMatch[2]! }
   }
 
   throw new Error(`Cannot parse GitHub repository from: ${input}`)
@@ -90,8 +90,8 @@ export function parseGitHubOwner(input: string): string {
     }
 
     const segments = url.pathname.split('/').filter(Boolean)
-    if (segments.length === 1 && /^[A-Za-z0-9_.-]+$/.test(segments[0])) {
-      return segments[0]
+    if (segments.length === 1 && /^[A-Za-z0-9_.-]+$/.test(segments[0]!)) {
+      return segments[0]!
     }
   } catch {
     // Fall through to the common error below.
@@ -344,7 +344,7 @@ export async function runWithConcurrency<T>(
     while (next < tasks.length) {
       const index = next++
       try {
-        results[index] = { status: 'fulfilled', value: await tasks[index]() }
+        results[index] = { status: 'fulfilled', value: await tasks[index]!() }
       } catch (reason) {
         results[index] = { status: 'rejected', reason }
       }

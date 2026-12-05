@@ -111,7 +111,7 @@ function pmIcon(pm: string | null | undefined): string {
 }
 
 function pmColor(pm: string | null | undefined): string {
-  return PM_COLORS[(pm ?? 'unknown').toLowerCase()] ?? PM_COLORS.unknown
+  return PM_COLORS[(pm ?? 'unknown').toLowerCase()] ?? PM_COLORS.unknown!
 }
 
 const { getSortableHeader } = useSortableTable()

@@ -202,7 +202,7 @@ const PM_ICONS: Record<string, string> = {
 }
 
 function pmColor(pm: string | null | undefined): string {
-  return PM_COLORS[(pm ?? 'unknown').toLowerCase()] ?? PM_COLORS.unknown
+  return PM_COLORS[(pm ?? 'unknown').toLowerCase()] ?? PM_COLORS.unknown!
 }
 
 function pmIcon(pm: string | null | undefined): string {

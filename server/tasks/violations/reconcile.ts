@@ -9,6 +9,6 @@ export default defineTask({
   async run() {
     const summary = await violationService.reconcileAll()
     logger.info(summary, 'Reconciled violation tracking')
-    return summary
+    return { result: summary }
   }
 })

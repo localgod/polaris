@@ -9,6 +9,6 @@ export default defineTask({
   async run() {
     const jobId = await healthRefreshService.enqueueScheduledRefresh()
     logger.info({ jobId }, 'Enqueued scheduled health refresh job')
-    return { jobId }
+    return { result: { jobId } }
   }
 })

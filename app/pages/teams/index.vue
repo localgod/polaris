@@ -167,7 +167,7 @@ const baseColumns: TableColumn<Team>[] = [
           to: `/teams/${encodeURIComponent(team.name)}`,
           class: 'font-medium hover:underline'
         }, () => team.name),
-        team.description ? h('p', { class: 'text-sm text-muted' }, team.description) : null
+        team.responsibilityArea ? h('p', { class: 'text-sm text-muted' }, team.responsibilityArea) : null
       ].filter(Boolean))
     }
   },

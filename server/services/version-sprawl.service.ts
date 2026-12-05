@@ -36,12 +36,12 @@ export class VersionSprawlService {
       technologyName: group.technologyName,
       versions,
       versionCount: group.versionCount,
-      versionRange: { oldest: versions[0], newest: versions[versions.length - 1] },
+      versionRange: { oldest: versions[0]!, newest: versions[versions.length - 1]! },
       affectedSystemCount: group.affectedSystemCount,
       versionBreakdown: group.versionBreakdown,
       sprawlScore: calculateSprawlScore(group, hasEolVersion),
       severity: severityFor(group.versionCount, hasEolVersion),
-      recommendedVersion: versions[versions.length - 1],
+      recommendedVersion: versions[versions.length - 1]!,
       hasEolVersion
     }
   }

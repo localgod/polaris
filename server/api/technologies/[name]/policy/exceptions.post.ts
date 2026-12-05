@@ -91,7 +91,7 @@ export default defineEventHandler(async (event) => {
       technologyName,
       time: body.time,
       reason: body.reason,
-      approver: user.name ?? user.email,
+      approver: ('name' in user ? user.name : null) ?? user.email ?? user.id,
       scope: body.scope,
       scopeName: body.scopeName,
       environment: body.environment ?? null,

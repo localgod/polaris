@@ -19,6 +19,6 @@ export default defineTask({
       logger.info(satellites, 'Deleted orphaned satellite nodes')
     }
 
-    return { deletedCount, ...satellites }
+    return { result: { deletedCount, ...satellites } }
   }
 })

@@ -1,6 +1,6 @@
 import { BaseRepository } from './base.repository'
 import type { Record as Neo4jRecord } from 'neo4j-driver'
-import type { Repository } from '~~/types/api'
+import type { BusinessCriticality, Repository, SystemEnvironment } from '~~/types/api'
 import { buildOrderByClause, type SortParams, type SortConfig } from '../utils/sorting'
 import { injectWhereConditions, injectPlaceholder, loadQuery } from '../utils/query-loader'
 import { buildCreateChanges } from '../utils/audit-diff'
@@ -21,8 +21,8 @@ export interface System {
   name: string
   domain: string | null
   ownerTeam: string | null
-  businessCriticality: string | null
-  environment: string | null
+  businessCriticality: BusinessCriticality | null
+  environment: SystemEnvironment | null
   componentCount: number
   repositoryCount: number
 }

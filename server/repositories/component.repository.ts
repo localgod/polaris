@@ -309,7 +309,7 @@ export class ComponentRepository extends BaseRepository {
     })
 
     const { records } = await this.executeQuery(cypher, params)
-    const total = records.length > 0 ? records[0].get('total').toNumber() : 0
+    const total = records.length > 0 ? records[0]!.get('total').toNumber() : 0
     return {
       data: records.map(record => this.mapToComponent(record)),
       total
@@ -358,7 +358,7 @@ export class ComponentRepository extends BaseRepository {
     })
 
     const { records } = await this.executeQuery(cypher, params)
-    const total = records.length > 0 ? records[0].get('total').toNumber() : 0
+    const total = records.length > 0 ? records[0]!.get('total').toNumber() : 0
     return {
       data: records.map(record => this.mapToGroupedComponent(record)),
       total
@@ -377,7 +377,7 @@ export class ComponentRepository extends BaseRepository {
 
     const { records } = await this.executeQuery(query, params)
     if (records.length === 0) return null
-    return this.mapToComponentDetail(records[0])
+    return this.mapToComponentDetail(records[0]!)
   }
 
   async findDependencies(
@@ -402,7 +402,7 @@ export class ComponentRepository extends BaseRepository {
     const { records } = await this.executeQuery(query, params)
     if (records.length === 0) return null
 
-    const record = records[0]
+    const record = records[0]!
     const root = record.get('root') as DependencyPathNode
     const paths = (record.get('paths') ?? []) as DependencyPath[]
 
@@ -578,7 +578,7 @@ export class ComponentRepository extends BaseRepository {
 
       for (let index = 0; index < path.nodes.length; index += 1) {
         const pathNode = path.nodes[index]
-        if (!pathNode.name || !pathNode.version) break
+        if (!pathNode?.name || !pathNode.version) break
 
         const nodeKey = this.getDependencyNodeKey(pathNode)
         const isCircular = ancestors.has(nodeKey)
@@ -752,7 +752,8 @@ export class ComponentRepository extends BaseRepository {
       eol: null,
       packageMetadata: null,
       maintenanceHealth: null,
-      securityScorecard: null
+      securityScorecard: null,
+      vulnerabilities: null
     }
   }
 

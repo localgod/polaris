@@ -592,7 +592,8 @@ export interface System {
   environment: SystemEnvironment | null
   componentCount: number
   repositoryCount: number
-  lastSbomScanAt: string | null
+  /** Only present on the single-system detail response, not the list */
+  lastSbomScanAt?: string | null
 }
 
 export interface Repository {

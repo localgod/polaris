@@ -310,8 +310,8 @@ function parseMarkdown(text: string): MarkdownBlock[] {
       flushList()
       blocks.push({
         type: 'heading',
-        level: heading[1].length as 1 | 2 | 3,
-        content: parseInlineMarkdown(heading[2])
+        level: heading[1]!.length as 1 | 2 | 3,
+        content: parseInlineMarkdown(heading[2]!)
       })
       continue
     }
@@ -319,7 +319,7 @@ function parseMarkdown(text: string): MarkdownBlock[] {
     const listItem = /^-\s+(.+)$/.exec(line)
     if (listItem) {
       flushParagraph()
-      listItems.push(parseInlineMarkdown(listItem[1]))
+      listItems.push(parseInlineMarkdown(listItem[1]!))
       continue
     }
 

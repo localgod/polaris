@@ -68,7 +68,7 @@ export interface TechnologyGraphRow {
   versions: string[]
 }
 
-export interface TechnologyDetail extends Omit<Technology, 'versions'> {
+export interface TechnologyDetail extends Omit<Technology, 'versions' | 'componentCount' | 'constraintCount'> {
   versions: TechnologyVersionDetail[]
   stewardTeamEmail?: string | null
   lifecycleSummary?: TechnologyLifecycleSummary

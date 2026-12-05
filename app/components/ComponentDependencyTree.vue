@@ -137,7 +137,7 @@ interface DependencyTreeItem {
   node: DependencyNode
   loading?: boolean
   placeholder?: false
-  children?: DependencyTreeItem[]
+  children?: DependencyItem[]
 }
 
 interface DependencyPlaceholderItem {

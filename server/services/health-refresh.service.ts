@@ -210,11 +210,7 @@ export class HealthRefreshService {
     await this.healthRepo.markItemRunning(jobId, item.id)
 
     const component = await this.componentRepo.findByIdentity({
-      purl: item.componentPurl,
-      name: null,
-      version: null,
-      packageManager: null,
-      group: null
+      purl: item.componentPurl
     })
 
     if (!component) {

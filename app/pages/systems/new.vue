@@ -69,7 +69,7 @@
                   <UInput
                     v-model="repo.url"
                     type="url"
-                    placeholder="https://github.com/org/repo"
+                    :placeholder="repositoryUrlPlaceholder"
                     @blur="autoFillRepository(repo)"
                   />
                 </UFormField>
@@ -184,11 +184,14 @@ const environmentItems = [
   { label: 'Production', value: 'prod' }
 ]
 
+// Bound rather than inlined: a literal `//` in a template attribute makes vue-tsc drop the v-for scope
+const repositoryUrlPlaceholder = 'https://github.com/org/repo'
+
 function extractRepoName(url: string): string {
   if (!url) return ''
   url = url.replace(/\.git$/, '')
   const match = url.match(/\/([^/]+?)$/)
-  if (match) return match[1]
+  if (match) return match[1]!
   return ''
 }
 

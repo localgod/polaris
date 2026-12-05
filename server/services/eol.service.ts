@@ -168,8 +168,8 @@ export class EOLService {
     const match = /^pkg:([^/]+)\/(.+?)(?:@[^@]+)?(?:[?#].*)?$/.exec(purl)
     if (!match) return []
 
-    const type = decodeURIComponent(match[1])
-    const path = decodeURIComponent(match[2])
+    const type = decodeURIComponent(match[1]!)
+    const path = decodeURIComponent(match[2]!)
     const parts = path.split('/').filter(Boolean)
     const name = parts.at(-1) || null
     const namespace = parts.length > 1 ? parts.slice(0, -1).join('/') : null
@@ -214,7 +214,7 @@ export class EOLService {
       parts.slice(0, 3).join('.'),
       parts.slice(0, 2).join('.'),
       parts[0]
-    ].filter(Boolean)
+    ].filter((candidate): candidate is string => Boolean(candidate))
 
     return [...new Set(candidates.map(candidate => candidate.toLowerCase()))]
   }

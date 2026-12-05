@@ -13,7 +13,7 @@ export interface SystemIssues {
   healthIssues: ComponentIssueRow[]
 }
 
-export { ComponentIssueRow }
+export type { ComponentIssueRow }
 
 export const VALID_CRITICALITIES = [
   'critical', 'high', 'medium', 'low'

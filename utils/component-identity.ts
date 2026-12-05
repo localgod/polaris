@@ -8,7 +8,7 @@ export interface ComponentIdentity {
   version?: string
 }
 
-export function encodeComponentKey(component: Pick<Component, 'purl' | 'packageManager' | 'group' | 'name' | 'version'>): string {
+export function encodeComponentKey(component: Partial<Pick<Component, 'purl' | 'packageManager' | 'group' | 'name' | 'version'>>): string {
   const identity: ComponentIdentity = component.purl
     ? { purl: component.purl }
     : {

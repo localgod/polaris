@@ -90,7 +90,6 @@
             class="p-3 rounded-lg bg-elevated"
           >
             <strong>{{ team.name }}</strong>
-            <p v-if="team.responsibilityArea" class="text-sm text-muted">{{ team.responsibilityArea }}</p>
           </div>
         </div>
         <p v-else class="text-muted">You are not a member of any teams.</p>
