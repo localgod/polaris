@@ -25,6 +25,11 @@ updates:
     ignore:
       - dependency-name: "next-auth"
         versions: [">=4.23.0"]
+      # h3 must stay on v1 — Nuxt 4 runs on Nitro 2, which bundles h3 v1.
+      # h3 v2 has no createEvent (breaks test/fixtures/h3-event.ts) and only
+      # arrives with Nitro 3 / Nuxt 5. Re-evaluate on that migration.
+      - dependency-name: "h3"
+        update-types: ["version-update:semver-major"]
     # Group minor and patch updates together
     groups:
       production-dependencies:
