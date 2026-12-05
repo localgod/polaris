@@ -19,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.6.224] - 2026-12-05
+
+## What's Changed
+
+## 🔧 Maintenance
+
+* chore(actions): bump actions/setup-node from 7.1.0 to 7.2.0 @[dependabot[bot]](https://github.com/apps/dependabot) (#1090)
+* chore: release v0.6.223 @[github-actions[bot]](https://github.com/apps/github-actions) (#1094)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.223...v0.6.224
+
 ## [0.6.223] - 2026-12-05
 
 ## What's Changed
