@@ -44,6 +44,7 @@ function mountPage(systems: TechnologyImpactSystemRow[]) {
         NuxtLink: { props: ['to'], template: '<a><slot /></a>' },
         UAlert: { props: ['title', 'description'], template: '<div data-test="alert"><strong>{{ title }}</strong><span>{{ description }}</span></div>' },
         UBadge: { template: '<span><slot /></span>' },
+        UBreadcrumb: true,
         UButton: { props: ['label'], template: '<button>{{ label }}<slot /></button>' },
         UCard: { template: '<section data-test="card"><slot name="header" /><slot /></section>' },
         UIcon: true,
