@@ -11,6 +11,6 @@ export default defineTask({
     if (jobId) {
       logger.info({ jobId }, 'Processed health refresh job')
     }
-    return { jobId }
+    return { result: { jobId } }
   }
 })

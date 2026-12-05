@@ -89,6 +89,7 @@
 <script setup lang="ts">
 import { h } from 'vue'
 import type { TableColumn } from '@nuxt/ui'
+import type { SortingState } from '@tanstack/vue-table'
 
 definePageMeta({ middleware: 'auth' })
 
@@ -229,7 +230,7 @@ const columns: TableColumn<AuditEntry>[] = [
   }
 ]
 
-const sorting = ref([])
+const sorting = ref<SortingState>([])
 watch(sorting, () => { page.value = 1 })
 const selectedEntityType = ref('all')
 const selectedOperation = ref('all')
@@ -244,8 +245,8 @@ const queryParams = computed(() => {
   if (selectedEntityType.value && selectedEntityType.value !== 'all') params.entityType = selectedEntityType.value
   if (selectedOperation.value && selectedOperation.value !== 'all') params.operation = selectedOperation.value
   if (sorting.value.length) {
-    params.sortBy = sorting.value[0].id
-    params.sortOrder = sorting.value[0].desc ? 'desc' : 'asc'
+    params.sortBy = sorting.value[0]!.id
+    params.sortOrder = sorting.value[0]!.desc ? 'desc' : 'asc'
   }
   return params
 })

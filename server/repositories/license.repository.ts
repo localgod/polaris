@@ -2,6 +2,7 @@ import { BaseRepository } from './base.repository'
 import type { Record as Neo4jRecord } from 'neo4j-driver'
 import { buildOrderByClause, type SortConfig } from '../utils/sorting'
 import { loadQuery, injectWhereConditions, injectOrderBy, injectPlaceholder } from '../utils/query-loader'
+import type { BusinessCriticality, SystemEnvironment } from '~~/types/api'
 
 export interface License {
   id: string
@@ -31,8 +32,8 @@ export interface LicenseComponent {
 export interface LicenseViolation {
   teamName: string
   systemName: string
-  systemBusinessCriticality: string | null
-  systemEnvironment: string | null
+  systemBusinessCriticality: BusinessCriticality | null
+  systemEnvironment: SystemEnvironment | null
   componentName: string
   componentVersion: string
   componentPurl: string | null

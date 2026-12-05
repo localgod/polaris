@@ -193,7 +193,7 @@ const { sorting, page, pageSize, offset, sortBy, sortOrder } = usePaginatedSorti
 
 const { data, pending, error } = await useFetch<ApiResponse<LicenseViolation>>('/api/licenses/violations', {
   query: computed(() => ({
-    limit: pageSize.value,
+    limit: pageSize,
     offset: offset.value,
     sortBy: sortBy.value,
     sortOrder: sortOrder.value,

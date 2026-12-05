@@ -67,7 +67,7 @@ import spdxFull from 'spdx-license-list/full.js'
  *             schema:
  *               $ref: '#/components/schemas/ApiErrorResponse'
  */
-export default defineEventHandler(async (event): Promise<ApiResponse<License & { licenseText?: string }>> => {
+export default defineEventHandler(async (event): Promise<ApiResponse<License & { licenseText?: string | null }>> => {
   try {
     const id = getRouterParam(event, 'id')
 

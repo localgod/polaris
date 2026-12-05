@@ -96,7 +96,7 @@
             <UFormField label="GitHub Owner" required>
               <UInput
                 v-model="importOrganization"
-                placeholder="owner or https://github.com/owner"
+                :placeholder="organizationPlaceholder"
                 :disabled="isFetchingRepositories"
                 @keydown.enter.prevent="nextStep"
               />
@@ -823,6 +823,9 @@ function startImportPolling(jobId: string) {
 onBeforeUnmount(() => {
   stopImportPolling()
 })
+
+// Bound rather than inlined: a literal `//` in a template attribute makes vue-tsc drop the scope of what follows
+const organizationPlaceholder = 'owner or https://github.com/owner'
 
 // --- Edit System ---
 const editSystemSchema = z.object({

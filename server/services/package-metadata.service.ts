@@ -157,9 +157,9 @@ export class PackageMetadataService {
     const match = /^pkg:([^/]+)\/(.+)$/.exec(purl.trim())
     if (!match) return null
 
-    const type = this.safeDecode(match[1]).toLowerCase()
+    const type = this.safeDecode(match[1]!).toLowerCase()
     const system = SYSTEM_MAP[type]
-    const pathWithVersion = match[2].split(/[?#]/, 1)[0]
+    const pathWithVersion = match[2]!.split(/[?#]/, 1)[0]
     if (!pathWithVersion) return null
 
     const versionIndex = pathWithVersion.lastIndexOf('@')
@@ -553,7 +553,7 @@ export class PackageMetadataService {
   private firstReleaseUploadTime(files: Array<{ upload_time_iso_8601?: string }>): string | null {
     return files
       .map(file => file.upload_time_iso_8601)
-      .filter((date): date is string => Boolean(date) && !Number.isNaN(Date.parse(date)))
+      .filter((date): date is string => Boolean(date) && !Number.isNaN(Date.parse(date!)))
       .sort((a, b) => Date.parse(a) - Date.parse(b))
       .at(0) || null
   }

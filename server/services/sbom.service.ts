@@ -353,7 +353,7 @@ export class SBOMService {
     const match = ref.match(/^pkg:[^/]+\/(.+)$/)
     if (!match?.[1]) return null
 
-    const withoutQualifiers = match[1].split(/[?#]/, 1)[0]
+    const withoutQualifiers = match[1].split(/[?#]/, 1)[0] ?? match[1]
     const versionSeparator = withoutQualifiers.lastIndexOf('@')
     const name = versionSeparator > 0
       ? withoutQualifiers.slice(0, versionSeparator)
@@ -867,7 +867,7 @@ export class SBOMService {
    * Compound SPDX expressions are decomposed into individual licenses.
    */
   private extractCycloneDXLicenses(licenses: unknown[]): ComponentLicense[] {
-    return licenses.flatMap(l => {
+    return licenses.flatMap((l): ComponentLicense[] => {
       const license = l as Record<string, unknown>
       if (license.expression) {
         const expr = license.expression as string

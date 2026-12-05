@@ -15,7 +15,7 @@ export async function cachedFetch<T>(
   storageFactory: () => CacheStorage = () => useStorage('cache:api') as CacheStorage
 ): Promise<T> {
   const storage = storageFactory()
-  const cached = await getCachedValue(storage, key)
+  const cached = await getCachedValue<T>(storage, key)
 
   if (cached && cached.expiresAt > Date.now()) {
     return cached.value

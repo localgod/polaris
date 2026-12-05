@@ -252,7 +252,6 @@ const selectableUsers = computed(() => {
 async function openImpersonateModal() {
   impersonateModalOpen.value = true
   impersonateError.value = ''
-  userSearch.value = ''
   usersLoading.value = true
   try {
     const data = await $fetch<{ success: boolean; data: { id: string; email: string; name: string | null; role: string }[] }>('/api/users?limit=200')
