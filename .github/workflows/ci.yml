@@ -47,9 +47,6 @@ jobs:
 
   typecheck:
     runs-on: ubuntu-latest
-    # Non-blocking until the existing type errors are paid down — flip this to
-    # false (or delete it) once `npm run typecheck` passes on main.
-    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

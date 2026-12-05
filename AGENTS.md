@@ -11,7 +11,7 @@ npm run dev               # Start Nuxt dev server (http://localhost:3000)
 npm run build             # Generates OpenAPI docs, then builds Nuxt + copies runtime assets
 npm run lint              # ESLint (Nuxt-configured)
 npm run lint:fix          # ESLint with auto-fix
-npm run typecheck         # nuxt typecheck (vue-tsc) — not yet clean, non-blocking in CI
+npm run typecheck         # nuxt typecheck (vue-tsc) — clean; blocking in CI
 
 # Tests — run a specific layer to stay fast
 npm run test              # All unit tests (excludes integration)
@@ -160,7 +160,7 @@ Migration files go in `schema/migrations/common/` (all envs), `dev/`, or `prod/`
 
 - Direct pushes to `main` are blocked
 - All changes must go through Pull Requests
-- CI checks (lint, tests, build) must pass before merging; the type-check job runs too but is non-blocking for now
+- CI checks (lint, type-check, tests, build) must pass before merging
 - Code review may be required (depending on configuration)
 
 ### Workflow for Changes
