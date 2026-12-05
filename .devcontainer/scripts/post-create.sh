@@ -46,7 +46,7 @@ echo "📦 Installing npm dependencies..."
 echo "✅ npm dependencies installed"
 
 # ── Playwright ───────────────────────────────────────────────────────────────
-# Chromium only — it is the only browser the e2e tests, Lighthouse and the
+# Chromium only — it is the only browser the e2e tests and the
 # chrome-devtools MCP server use. Firefox/WebKit would add ~1GB for nothing.
 echo "📥 Installing Playwright Chromium (with system dependencies)..."
 (cd /workspaces/polaris && npx playwright install --with-deps chromium) \
