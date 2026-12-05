@@ -19,6 +19,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.6.228] - 2026-12-05
+
+## What's Changed
+
+* chore: remove Lighthouse from CI and the project @localgod (#1101)
+
+## 🔧 Maintenance
+
+* chore: release v0.6.226 @[github-actions[bot]](https://github.com/apps/github-actions) (#1099)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.227...v0.6.228
+
+## [0.6.227] - 2026-12-05
+
+## What's Changed
+
+* ci: make typecheck blocking @localgod (#1098)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.226...v0.6.227
+
 ## [0.6.226] - 2026-12-05
 
 ## What's Changed
