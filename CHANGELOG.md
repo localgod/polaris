@@ -19,6 +19,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.6.230] - 2026-12-08
+
+## What's Changed
+
+## 🔧 Maintenance
+
+* chore(deps)(deps-dev): bump @iconify-json/lucide from 1.2.163 to 1.2.164 in the development-dependencies group @[dependabot[bot]](https://github.com/apps/dependabot) (#1104)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.229...v0.6.230
+
+## [0.6.229] - 2026-12-08
+
+## What's Changed
+
+## 🔧 Maintenance
+
+* chore(deps)(deps): bump vue from 3.5.46 to 3.5.47 in the production-dependencies group @[dependabot[bot]](https://github.com/apps/dependabot) (#1103)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.228...v0.6.229
+
+## [0.6.228] - 2026-12-05
+
+## What's Changed
+
+* chore: remove Lighthouse from CI and the project @localgod (#1101)
+
+## 🔧 Maintenance
+
+* chore: release v0.6.226 @[github-actions[bot]](https://github.com/apps/github-actions) (#1099)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.227...v0.6.228
+
+## [0.6.227] - 2026-12-05
+
+## What's Changed
+
+* ci: make typecheck blocking @localgod (#1098)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.226...v0.6.227
+
 ## [0.6.226] - 2026-12-05
 
 ## What's Changed
