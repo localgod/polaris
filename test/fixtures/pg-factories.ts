@@ -1,6 +1,8 @@
 /** Small builders for Postgres repository specs. Each inserts one row and returns its id. */
 import { eq } from 'drizzle-orm'
-import { componentDependencies, components, systemComponents, systems, teams, technologies } from '../../server/database/schema'
+import {
+  componentDependencies, componentLicenses, components, licenses, systemComponents, systems, teams, technologies, technologyPolicies
+} from '../../server/database/schema'
 import type { Db } from '../../server/utils/db'
 
 type Usage = { scope?: string | null; isDirect?: boolean }
@@ -47,6 +49,18 @@ export function factories(db: () => Db) {
           systemId: await idOf(systems, system), componentId: row!.id, isDirect: true, ...usage
         })
       }
+      return row!.id
+    },
+    /** Attach a licence to a component, creating the licence on first use. */
+    async license(id: string, componentId: string, values: Partial<typeof licenses.$inferInsert> = {}) {
+      await db().insert(licenses).values({ id, name: `${id} License`, ...values }).onConflictDoNothing()
+      await db().insert(componentLicenses).values({ licenseId: id, componentId })
+    },
+    /** The active policy for a technology. */
+    async policy(technology: string, time: string, values: Partial<typeof technologyPolicies.$inferInsert> = {}) {
+      const [row] = await db().insert(technologyPolicies).values({
+        technologyId: await idOf(technologies, technology), time, status: 'active', createdBy: 'admin', ...values
+      }).returning()
       return row!.id
     },
     async dependsOn(componentId: string, ...dependsOnIds: string[]) {
