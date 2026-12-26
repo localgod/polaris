@@ -935,7 +935,7 @@ The project implements a Technology Catalog with SBOM support.
 **SBOM:**
 - `(Component)-[:HAS_HASH]->(Hash)` - Integrity verification
 - `(Component)-[:HAS_LICENSE]->(License)` - License tracking
-- `(Component)-[:HAS_REFERENCE]->(ExternalReference)` - External resources
+- `(Component)-[:HAS_EXTERNAL_REF]->(ExternalReference)` - External resources
 - `(Component)-[:HAS_VULNERABILITY]->(Vulnerability)` - Security tracking
 
 **Authorization:**

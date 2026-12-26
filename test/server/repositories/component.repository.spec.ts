@@ -572,7 +572,7 @@ describe('ComponentRepository', () => {
         ON CREATE SET license.name = 'MIT License', license.url = 'https://opensource.org/license/mit'
         CREATE (c)-[:HAS_LICENSE]->(license)
         CREATE (reference:ExternalReference { type: 'vcs', url: 'https://example.com/repo.git' })
-        CREATE (c)-[:HAS_REFERENCE]->(reference)
+        CREATE (c)-[:HAS_EXTERNAL_REF]->(reference)
       `, {
         name: `${PREFIX}detail-rich`,
         purl,

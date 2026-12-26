@@ -18,7 +18,7 @@ ORDER BY {{PRE_ORDER_BY}}
 OPTIONAL MATCH (sys:System)-[u:USES]->(c)
 OPTIONAL MATCH (c)-[:HAS_HASH]->(h:Hash)
 OPTIONAL MATCH (c)-[:HAS_LICENSE]->(l:License)
-OPTIONAL MATCH (c)-[:HAS_REFERENCE]->(ref:ExternalReference)
+OPTIONAL MATCH (c)-[:HAS_EXTERNAL_REF]->(ref:ExternalReference)
 WITH c, tech, total,
      count(DISTINCT sys) as systemCount,
      // Collect scope/isDirect only for the filtered system (if any); take first non-null value
