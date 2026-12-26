@@ -35,6 +35,16 @@ if [ -d /home/node/.claude ] && [ "$(stat -c %U /home/node/.claude)" != "node" ]
     sudo chown -R node:node /home/node/.claude
 fi
 
+# ── Claude Code auto-update ──────────────────────────────────────────────────
+# The claude-code feature installs the CLI with npm as root, so its package dir
+# is root-owned and auto-update (running as node) fails with "no write
+# permission to npm prefix". Hand the package dir to node.
+CLAUDE_PKG_DIR=/usr/local/share/npm-global/lib/node_modules/@anthropic-ai
+if [ -d "$CLAUDE_PKG_DIR" ] && [ "$(stat -c %U "$CLAUDE_PKG_DIR")" != "node" ]; then
+    echo "🔑 Taking ownership of $CLAUDE_PKG_DIR..."
+    sudo chown -R node:npm "$CLAUDE_PKG_DIR"
+fi
+
 # ── npm dependencies ─────────────────────────────────────────────────────────
 # `npm ci` (not `npm install`) so the container matches package-lock.json exactly —
 # node_modules is bind-mounted from the host and otherwise drifts behind the lockfile.
