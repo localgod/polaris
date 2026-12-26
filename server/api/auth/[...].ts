@@ -99,7 +99,7 @@ export default NuxtAuthHandler({
             token.teams = authData.teams
           }
         } catch (error) {
-          logger.error({ err: error }, 'Error fetching user data from Neo4j')
+          logger.error({ err: error }, 'Error fetching user data')
         }
       }
 
@@ -119,7 +119,7 @@ export default NuxtAuthHandler({
     },
 
     async signIn({ user, account, profile }) {
-      // Create or update user in Neo4j on sign in
+      // Create or update user on sign in
       if (user && account && profile) {
         try {
           const superuserEmails = (process.env.SUPERUSER_EMAILS || '')
@@ -157,7 +157,7 @@ export default NuxtAuthHandler({
             role: isSuperuser ? 'superuser' : 'user'
           })
         } catch (error) {
-          logger.error({ err: error }, 'Error creating/updating user in Neo4j')
+          logger.error({ err: error }, 'Error creating/updating user')
           // Don't block sign in if database update fails
         }
       }

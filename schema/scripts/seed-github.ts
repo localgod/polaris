@@ -4,7 +4,7 @@
  * Seed Database from GitHub Repositories
  * 
  * This script performs a complete database seeding:
- * 1. Seeds governance data (teams, technologies, policies, approvals) from fixtures
+ * 1. Seeds the teams from fixtures
  * 2. Imports GitHub repositories through the admin import API
  * 3. Creates fixture-specific technology and ownership relationships
  * 
@@ -25,23 +25,15 @@
 import { execSync } from 'child_process'
 import { existsSync, readFileSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import neo4j from 'neo4j-driver'
+import { loadEnvFile } from 'process'
 import { randomBytes, createHash } from 'crypto'
+import { and, eq } from 'drizzle-orm'
+import { apiTokens, systems, teams, users } from '../../server/database/schema'
+import type { Db } from '../../server/utils/db'
+import { connectFromEnv } from './database'
 
-// Load .env file manually
-const envPath = join(process.cwd(), '.env')
-if (existsSync(envPath)) {
-  const envContent = readFileSync(envPath, 'utf-8')
-  envContent.split('\n').forEach(line => {
-    const trimmed = line.trim()
-    if (trimmed && !trimmed.startsWith('#')) {
-      const [key, ...valueParts] = trimmed.split('=')
-      if (key && valueParts.length > 0) {
-        process.env[key.trim()] = valueParts.join('=').trim()
-      }
-    }
-  })
-}
+// Variables already set win over .env
+if (existsSync('.env')) loadEnvFile('.env')
 
 interface RepositoryConfig {
   url: string
@@ -86,17 +78,6 @@ function getApiBaseUrl(): string {
     return replaced
   }
   return raw
-}
-
-/**
- * Get Neo4j driver
- */
-function getDriver(): neo4j.Driver {
-  const uri = process.env.NEO4J_URI || 'bolt://localhost:7687'
-  const username = process.env.NEO4J_USERNAME || 'neo4j'
-  const password = process.env.NEO4J_PASSWORD || 'devpassword'
-  
-  return neo4j.driver(uri, neo4j.auth.basic(username, password))
 }
 
 /**
@@ -157,17 +138,17 @@ async function processRepository(config: RepositoryConfig, apiToken: string): Pr
 }
 
 /**
- * Run fixture seeding (teams, infrastructure technologies, policies, approvals)
+ * Run fixture seeding (teams)
  */
 async function seedFixtures(clear: boolean): Promise<void> {
-  console.log('\n📋 Seeding governance data (teams, infrastructure technologies, policies)...\n')
+  console.log('\n📋 Seeding teams...\n')
   
   try {
     const clearFlag = clear ? ' -- --clear' : ''
     execSync(`npm run seed${clearFlag}`, {
       stdio: 'inherit'
     })
-    console.log('\n✅ Governance data seeded\n')
+    console.log('\n✅ Teams seeded\n')
   } catch (error) {
     throw new Error(`Failed to seed fixtures: ${error instanceof Error ? error.message : error}`, { cause: error })
   }
@@ -178,21 +159,19 @@ async function seedFixtures(clear: boolean): Promise<void> {
  * Returns the user email
  */
 async function ensureTechnicalUserExists(): Promise<string> {
-  const driver = getDriver()
-  const session = driver.session()
+  const { db, close } = connectFromEnv()
   
   try {
     // Check if any technical user exists
-    const result = await session.run(
-      'MATCH (u:User {provider: "technical"}) RETURN u.id as id, u.email as email LIMIT 1'
-    )
+    const [existing] = await db.select({ id: users.id, email: users.email }).from(users)
+      .where(eq(users.provider, 'technical')).limit(1)
     
     let userId: string
     let email: string
     
-    if (result.records.length > 0) {
-      email = result.records[0].get('email')
-      userId = result.records[0].get('id')
+    if (existing) {
+      email = existing.email ?? existing.id
+      userId = existing.id
       console.log(`✅ Found existing technical user: ${email}\n`)
     } else {
       // No technical user exists, create one
@@ -201,29 +180,7 @@ async function ensureTechnicalUserExists(): Promise<string> {
       email = 'seed-bot@polaris.local'
       const name = 'Seed Bot'
       userId = `technical-${randomBytes(16).toString('hex')}`
-      const createdAt = new Date().toISOString()
-      
-      await session.run(
-        `
-        CREATE (u:User {
-          id: $id,
-          email: $email,
-          name: $name,
-          provider: 'technical',
-          role: 'superuser',
-          avatarUrl: null,
-          createdAt: datetime($createdAt),
-          lastLogin: null
-        })
-        RETURN u.email as email
-        `,
-        {
-          id: userId,
-          email,
-          name,
-          createdAt
-        }
-      )
+      await db.insert(users).values({ id: userId, email, name, provider: 'technical', role: 'superuser' })
       
       console.log(`✅ Created technical user: ${email}`)
       console.log(`   Role: superuser`)
@@ -231,14 +188,13 @@ async function ensureTechnicalUserExists(): Promise<string> {
     }
     
     // Ensure a valid API token exists for this user
-    await ensureApiToken(session, userId)
+    await ensureApiToken(db, userId)
     
     return email
   } catch (error) {
     throw new Error(`Failed to ensure technical user exists: ${error instanceof Error ? error.message : error}`, { cause: error })
   } finally {
-    await session.close()
-    await driver.close()
+    await close()
   }
 }
 
@@ -247,19 +203,15 @@ async function ensureTechnicalUserExists(): Promise<string> {
  * If SEED_API_TOKEN is set, verify its hash exists. If not, generate
  * a new token, store it, and update .env.
  */
-async function ensureApiToken(session: neo4j.Session, userId: string): Promise<void> {
+async function ensureApiToken(db: Db, userId: string): Promise<void> {
   const existingToken = process.env.SEED_API_TOKEN
 
   if (existingToken) {
     // Check if the hash of the current token exists in the database
     const tokenHash = createHash('sha256').update(existingToken, 'utf8').digest('hex')
-    const result = await session.run(
-      `MATCH (t:ApiToken {tokenHash: $tokenHash, revoked: false})<-[:HAS_API_TOKEN]-(u:User)
-       RETURN t.id as id`,
-      { tokenHash }
-    )
+    const valid = await db.$count(apiTokens, and(eq(apiTokens.tokenHash, tokenHash), eq(apiTokens.revoked, false)))
 
-    if (result.records.length > 0) {
+    if (valid > 0) {
       return // Token is valid and exists in the database
     }
 
@@ -270,23 +222,7 @@ async function ensureApiToken(session: neo4j.Session, userId: string): Promise<v
   const plaintextToken = existingToken || randomBytes(32).toString('base64url')
   const tokenHash = createHash('sha256').update(plaintextToken, 'utf8').digest('hex')
   const tokenId = randomBytes(16).toString('hex')
-  const createdAt = new Date().toISOString()
-
-  await session.run(
-    `MATCH (u:User {id: $userId})
-     CREATE (t:ApiToken {
-       id: $tokenId,
-       tokenHash: $tokenHash,
-       createdAt: datetime($createdAt),
-       expiresAt: null,
-       revoked: false,
-       createdBy: $userId,
-       description: 'Auto-generated seed token'
-     })
-     CREATE (u)-[:HAS_API_TOKEN]->(t)
-     RETURN t.id as id`,
-    { userId, tokenId, tokenHash, createdAt }
-  )
+  await db.insert(apiTokens).values({ id: tokenId, userId, tokenHash, description: 'Auto-generated seed token' })
 
   // Update .env if we generated a new token or need to persist the current one
   if (!existingToken) {
@@ -371,43 +307,20 @@ async function createTeamSystemRelationships(): Promise<void> {
     return
   }
   
-  const driver = getDriver()
-  const session = driver.session()
+  const { db, close } = connectFromEnv()
   
   try {
-    let created = 0
-    let skipped = 0
-    
     for (const rel of teamSystems) {
-      const result = await session.run(
-        `
-        MATCH (team:Team {name: $team})
-        MATCH (sys:System {name: $system})
-        MERGE (team)-[o:OWNS]->(sys)
-        ON CREATE SET o.createdAt = datetime()
-        RETURN team.name as team, sys.name as system, 
-               CASE WHEN o.createdAt = datetime() THEN 'created' ELSE 'exists' END as status
-        `,
-        { team: rel.team, system: rel.system }
-      )
-      
-      if (result.records.length > 0) {
-        const status = result.records[0].get('status')
-        if (status === 'created') {
-          console.log(`  ✅ ${rel.team} -> ${rel.system}`)
-          created++
-        } else {
-          skipped++
-        }
-      } else {
-        console.log(`  ⚠️  Could not link ${rel.team} -> ${rel.system} (team or system not found)`)
-      }
+      const [team] = await db.select({ id: teams.id }).from(teams).where(eq(teams.name, rel.team))
+      const updated = team
+        ? await db.update(systems).set({ ownerTeamId: team.id }).where(eq(systems.name, rel.system)).returning({ id: systems.id })
+        : []
+      console.log(updated.length > 0
+        ? `  ✅ ${rel.team} -> ${rel.system}`
+        : `  ⚠️  Could not link ${rel.team} -> ${rel.system} (team or system not found)`)
     }
-    
-    console.log(`\n  Created ${created} relationships, ${skipped} already existed`)
   } finally {
-    await session.close()
-    await driver.close()
+    await close()
   }
 }
 
@@ -416,8 +329,7 @@ async function createTeamSystemRelationships(): Promise<void> {
  *
  * Reads the component_technologies section from the fixture file and, for each
  * entry where the component actually exists in the database, creates a Technology
- * node linked to all matching components via IS_VERSION_OF. Then applies
- * stewardship, policy, and TIME approval relationships.
+ * linked to all matching components, with ownerTeam as its steward.
  */
 async function createTechnologiesFromComponents(apiToken: string): Promise<void> {
   console.log('\n🔧 Creating technologies from discovered components...\n')
@@ -437,7 +349,7 @@ async function createTechnologiesFromComponents(apiToken: string): Promise<void>
 
   const baseUrl = getApiBaseUrl()
 
-  // Step 1: Create technologies via the API. This claims an existing,
+  // Create technologies via the API. This claims an existing,
   // currently-unlinked Component named ct.componentName -- if no such
   // Component exists (e.g. this repo doesn't actually depend on it), the
   // API 404s and the failure branch below skips it, which is correct: a
@@ -456,7 +368,8 @@ async function createTechnologiesFromComponents(apiToken: string): Promise<void>
           domain: ct.technology.domain,
           vendor: ct.technology.vendor,
           ownerTeam: ct.ownerTeam,
-          componentName: ct.componentName
+          componentName: ct.componentName,
+          componentPackageManager: ct.packageManager
         })
       })
 
@@ -474,68 +387,6 @@ async function createTechnologiesFromComponents(apiToken: string): Promise<void>
       continue
     }
   }
-
-  // Step 2: Apply stewardship, policies, and approvals via Cypher
-  const driver = getDriver()
-  const session = driver.session()
-
-  try {
-    // Stewardship relationships
-    for (const ct of componentTechs) {
-      for (const teamName of ct.stewardTeams || []) {
-        await session.run(`
-          MATCH (team:Team {name: $team})
-          MATCH (tech:Technology {name: $technology})
-          MERGE (team)-[:STEWARDED_BY]->(tech)
-        `, { team: teamName, technology: ct.technology.name })
-      }
-    }
-    console.log('  ✅ Stewardship relationships created')
-
-    // Policy relationships
-    for (const ct of componentTechs) {
-      for (const policyName of ct.policies || []) {
-        await session.run(`
-          MATCH (pol:Policy {name: $policy})
-          MATCH (tech:Technology {name: $technology})
-          MERGE (pol)-[:GOVERNS]->(tech)
-        `, { policy: policyName, technology: ct.technology.name })
-      }
-    }
-    console.log('  ✅ Policy relationships created')
-
-    // TIME approvals
-    for (const ct of componentTechs) {
-      for (const approval of ct.approvals || []) {
-        await session.run(`
-          MATCH (team:Team {name: $team})
-          MATCH (tech:Technology {name: $technology})
-          MERGE (team)-[a:APPROVES]->(tech)
-          SET a.time = $time,
-              a.approvedAt = CASE WHEN $approvedAt IS NOT NULL THEN datetime($approvedAt) ELSE datetime() END,
-              a.deprecatedAt = CASE WHEN $deprecatedAt IS NOT NULL THEN datetime($deprecatedAt) ELSE null END,
-              a.eolDate = CASE WHEN $eolDate IS NOT NULL THEN date($eolDate) ELSE null END,
-              a.migrationTarget = $migrationTarget,
-              a.notes = $notes,
-              a.approvedBy = $approvedBy
-        `, {
-          team: approval.team,
-          technology: ct.technology.name,
-          time: approval.time,
-          approvedAt: approval.approvedAt || null,
-          deprecatedAt: approval.deprecatedAt || null,
-          eolDate: approval.eolDate || null,
-          migrationTarget: approval.migrationTarget || null,
-          notes: approval.notes || null,
-          approvedBy: approval.approvedBy || null
-        })
-      }
-    }
-    console.log('  ✅ TIME approvals created')
-  } finally {
-    await session.close()
-    await driver.close()
-  }
 }
 
 /**
@@ -547,7 +398,7 @@ async function seedFromGitHub(options: SeedOptions): Promise<void> {
   
   // Seed fixtures first (teams)
   // SBOM-discoverable technologies (React, Vue, etc.) are created later from components
-  // This must run before ensureTechnicalUserExists because --clear deletes all non-Migration nodes
+  // This must run before ensureTechnicalUserExists because --clear empties every table
   await seedFixtures(options.clear)
   
   // Ensure a technical user and API token exist (after fixtures, which may clear the DB)
@@ -582,9 +433,7 @@ async function seedFromGitHub(options: SeedOptions): Promise<void> {
       }
     }
     
-    // Create technologies from discovered components
-    // This uses component_technologies from fixtures to create Technology nodes
-    // linked to SBOM-discovered components, then applies governance data
+    // Create technologies, with their steward, from discovered components
     await createTechnologiesFromComponents(apiToken)
     
     // Create team-system relationships from fixtures

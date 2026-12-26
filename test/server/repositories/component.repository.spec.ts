@@ -1,1095 +1,378 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { eq } from 'drizzle-orm'
+import { componentExternalReferences, componentHashes, componentLicenses, components, licenses } from '../../../server/database/schema'
 import { ComponentRepository } from '../../../server/repositories/component.repository'
-import { getTestContext, cleanupTestData, seed, type TestContext } from '../../fixtures/neo4j-test-helper'
-import type { Session } from 'neo4j-driver'
+import { factories } from '../../fixtures/pg-factories'
+import { getPgTestContext, truncateAll, type PgTestContext } from '../../fixtures/pg-test-helper'
 
-const PREFIX = 'test_component_repo_'
-let ctx: TestContext
+let ctx: PgTestContext
 let repo: ComponentRepository
-let session: Session
+const add = factories(() => ctx.db)
 
-beforeAll(async () => { ctx = await getTestContext() })
-afterAll(async () => { if (ctx.neo4jAvailable) await cleanupTestData(ctx.driver, { prefix: PREFIX }) })
-
-beforeEach(async () => {
-  if (!ctx.neo4jAvailable) return
-  await cleanupTestData(ctx.driver, { prefix: PREFIX })
-  repo = new ComponentRepository(ctx.driver)
-  session = ctx.driver.session()
+beforeAll(async () => {
+  ctx = await getPgTestContext()
+  repo = new ComponentRepository(ctx.db)
+})
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-afterEach(async () => { if (session) await session.close() })
+const names = (result: { data: { name: string }[] }) => result.data.map(row => row.name)
+
+async function license(id: string, componentId: string, allowed: boolean | null = null) {
+  await ctx.db.insert(licenses).values({ id, name: `${id} License`, allowed }).onConflictDoNothing()
+  await ctx.db.insert(componentLicenses).values({ licenseId: id, componentId })
+}
 
 describe('ComponentRepository', () => {
   describe('[contract] findAll()', () => {
-    it('should return components with required properties', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Component {
-          name: $name, version: '18.2.0', packageManager: 'npm',
-          purl: $purl, type: 'library'
-        })
-      `, { name: `${PREFIX}react`, purl: `pkg:npm/${PREFIX}react@18.2.0` })
+    it('returns components with their technology, system count and related rows', async () => {
+      await add.system('A')
+      await add.system('B')
+      await add.technology('React')
+      const id = await add.component('react', { technology: 'React', usedBy: { A: {}, B: {} }, type: 'library' })
+      await license('MIT', id, true)
+      await ctx.db.insert(componentHashes).values({ componentId: id, algorithm: 'SHA-256', value: 'abc' })
+      await ctx.db.insert(componentExternalReferences).values({ componentId: id, type: 'vcs', url: 'https://example.com' })
+      await add.component('bare')
 
-      const { data } = await repo.findAll()
-      const comp = data.find(c => c.name === `${PREFIX}react`)
+      const { data, total } = await repo.findAll()
 
-      expect(comp).toBeDefined()
-      expect(comp!.name).toBe(`${PREFIX}react`)
-      expect(comp!.version).toBe('18.2.0')
-      expect(comp!.packageManager).toBe('npm')
-      expect(comp!).toHaveProperty('hashes')
-      expect(comp!).toHaveProperty('licenses')
+      expect(total).toBe(2)
+      expect(data[0]).toMatchObject({ name: 'bare', hashes: [], licenses: [], externalReferences: [], systemCount: 0, technologyName: null })
+      expect(data[1]).toMatchObject({
+        name: 'react', version: '1.0.0', packageManager: 'npm', purl: 'pkg:npm/react@1.0.0', type: 'library',
+        technologyName: 'React', systemCount: 2, scope: null, isDirect: null,
+        hashes: [{ algorithm: 'SHA-256', value: 'abc' }],
+        licenses: [{ id: 'MIT', name: 'MIT License', allowed: true }],
+        externalReferences: [{ type: 'vcs', url: 'https://example.com' }]
+      })
     })
 
-    it('should return correct data types', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Component {
-          name: $name, version: '3.3.4', packageManager: 'npm',
-          purl: $purl, type: 'library'
-        })
-      `, { name: `${PREFIX}vue`, purl: `pkg:npm/${PREFIX}vue@3.3.4` })
+    it('ignores hasLicense when a licence is given', async () => {
+      await license('MIT', await add.component('licensed'))
+      await add.component('unlicensed')
 
-      const { data } = await repo.findAll()
-      const comp = data.find(c => c.name === `${PREFIX}vue`)
-
-      expect(comp).toBeDefined()
-      expect(comp!.name).toBeTypeOf('string')
-      expect(comp!.version).toBeTypeOf('string')
-      expect(comp!.systemCount).toBeTypeOf('number')
-      expect(Array.isArray(comp!.hashes)).toBe(true)
-      expect(Array.isArray(comp!.licenses)).toBe(true)
+      const result = await repo.findAll({ license: 'MIT', hasLicense: false })
+      expect(names(result)).toEqual(['licensed'])
+      expect(result.total).toBe(1)
+      expect(names(await repo.findAll({ hasLicense: false }))).toEqual(['unlicensed'])
+      expect(names(await repo.findAll({ hasLicense: true }))).toEqual(['licensed'])
     })
 
-    it('should include system count', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (c:Component { name: $comp, version: '1.0.0', purl: $purl })
-        CREATE (s:System { name: $sys })
-        CREATE (s)-[:USES]->(c)
-      `, {
-        comp: `${PREFIX}lib`, sys: `${PREFIX}system-a`,
-        purl: `pkg:npm/${PREFIX}lib@1.0.0`
-      })
+    it('combines the direct and scope filters for one system, and reports its usage', async () => {
+      await add.system('S')
+      await add.system('Other')
+      await add.component('direct', { usedBy: { S: { scope: 'runtime' }, Other: { scope: 'dev' } } })
+      await add.component('transitive', { usedBy: { S: { scope: 'runtime', isDirect: false } } })
+      await add.component('dev', { usedBy: { S: { scope: 'dev' } } })
 
-      const { data } = await repo.findAll()
-      const comp = data.find(c => c.name === `${PREFIX}lib`)
+      const { data } = await repo.findAll({ system: 'S', directOnly: true, depScope: 'runtime' })
 
-      expect(comp).toBeDefined()
-      expect(comp!.systemCount).toBeGreaterThanOrEqual(1)
+      expect(data).toHaveLength(1)
+      expect(data[0]).toMatchObject({ name: 'direct', scope: 'runtime', isDirect: true, systemCount: 2 })
     })
 
-    it('should include technology mapping', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (c:Component { name: $comp, version: '18.2.0', purl: $purl })
-        CREATE (t:Technology { name: $tech })
-        CREATE (c)-[:IS_VERSION_OF]->(t)
-      `, {
-        comp: `${PREFIX}react-mapped`, tech: `${PREFIX}React`,
-        purl: `pkg:npm/${PREFIX}react-mapped@18.2.0`
-      })
+    it('filters to direct dependencies across all systems', async () => {
+      await add.system('S')
+      await add.component('direct', { usedBy: { S: {} } })
+      await add.component('transitive', { usedBy: { S: { isDirect: false } } })
+      await add.component('unused')
 
-      const { data } = await repo.findAll()
-      const comp = data.find(c => c.name === `${PREFIX}react-mapped`)
-
-      expect(comp).toBeDefined()
-      expect(comp!.technologyName).toBe(`${PREFIX}React`)
+      expect(names(await repo.findAll({ directOnly: true }))).toEqual(['direct'])
     })
 
-    it('should default hashes and licenses to empty arrays', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Component { name: $name, version: '1.0.0', purl: $purl })
-      `, { name: `${PREFIX}minimal`, purl: `pkg:npm/${PREFIX}minimal@1.0.0` })
+    it('hides dependencies whose only direct uses are for development', async () => {
+      await add.system('Run')
+      await add.system('Dev')
+      await add.component('normal', { usedBy: { Run: { scope: 'runtime' } } })
+      await add.component('no-scope', { usedBy: { Run: { scope: null } } })
+      await add.component('dev-only', { usedBy: { Dev: { scope: 'dev' } } })
+      await add.component('mixed', { usedBy: { Dev: { scope: 'dev' }, Run: { scope: 'runtime' } } })
+      await add.component('dev-direct', { usedBy: { Dev: { scope: 'dev' }, Run: { scope: 'runtime', isDirect: false } } })
 
-      const { data } = await repo.findAll()
-      const comp = data.find(c => c.name === `${PREFIX}minimal`)
+      expect(names(await repo.findAll({ directOnly: true, includeDev: false }))).toEqual(['mixed', 'no-scope', 'normal'])
+    })
+  })
 
-      expect(comp).toBeDefined()
-      expect(comp!.hashes).toEqual([])
-      expect(comp!.licenses).toEqual([])
+  describe('[pin] findAll() filters, sorting and paging', () => {
+    it('filters by each remaining field', async () => {
+      await add.team('Owners')
+      await add.system('Owned', 'Owners')
+      await add.technology('Vue')
+      const id = await add.component('match', {
+        technology: 'Vue', usedBy: { Owned: {} }, group: '@scope', type: 'framework', packageManager: 'maven'
+      })
+      await license('GPL', id, false)
+      await license('MIT', await add.component('other'), true)
+
+      for (const filters of [
+        { search: 'MATCH' }, { search: '@SCOPE' }, { packageManager: 'maven' }, { type: 'framework' },
+        { technology: 'Vue' }, { team: 'Owners' }, { licenseViolation: true }, { componentPurls: ['pkg:npm/match@1.0.0'] }
+      ]) {
+        expect(names(await repo.findAll(filters)), JSON.stringify(filters)).toEqual(['match'])
+      }
+      expect(names(await repo.findAll({ componentPurls: [] }))).toEqual([])
     })
 
-    it('should return total count alongside data', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Component { name: $n1, version: '1.0.0', purl: $p1 })
-        CREATE (:Component { name: $n2, version: '2.0.0', purl: $p2 })
-      `, {
-        n1: `${PREFIX}total-a`, n2: `${PREFIX}total-b`,
-        p1: `pkg:npm/${PREFIX}total-a@1.0.0`, p2: `pkg:npm/${PREFIX}total-b@2.0.0`
-      })
+    it('pages after sorting, and reports the total before paging', async () => {
+      await add.system('A')
+      await add.system('B')
+      await add.component('none')
+      await add.component('one', { usedBy: { A: {} } })
+      await add.component('two', { usedBy: { A: {}, B: {} } })
 
-      const { total } = await repo.findAll()
+      const page = await repo.findAll({ sortBy: 'systemCount', sortOrder: 'desc', limit: 1, offset: 1 })
 
-      expect(total).toBeGreaterThanOrEqual(2)
-    })
-
-    it('should ignore hasLicense when license is specified', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (c:Component { name: $name, version: '1.0.0', purl: $purl })
-        MERGE (l:License { id: 'MIT' })
-        ON CREATE SET l.name = 'MIT License'
-        CREATE (c)-[:HAS_LICENSE]->(l)
-      `, {
-        name: `${PREFIX}licensed`,
-        purl: `pkg:npm/${PREFIX}licensed@1.0.0`
-      })
-
-      // license=MIT with hasLicense=false should still return the component
-      // because hasLicense is ignored when a specific license is given
-      const { data } = await repo.findAll({ license: 'MIT', hasLicense: false })
-      const comp = data.find(c => c.name === `${PREFIX}licensed`)
-
-      expect(comp).toBeDefined()
-      expect(comp!.licenses.length).toBeGreaterThanOrEqual(1)
-    })
-
-    it('should return correct total with license filter and hasLicense ignored', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (c:Component { name: $name, version: '1.0.0', purl: $purl })
-        MERGE (l:License { id: 'Apache-2.0' })
-        ON CREATE SET l.name = 'Apache License 2.0'
-        CREATE (c)-[:HAS_LICENSE]->(l)
-      `, {
-        name: `${PREFIX}count-lic`,
-        purl: `pkg:npm/${PREFIX}count-lic@1.0.0`
-      })
-
-      const { total } = await repo.findAll({ license: 'Apache-2.0', hasLicense: false })
-
-      expect(total).toBeGreaterThanOrEqual(1)
-    })
-
-    it('should combine direct dependency and scope filters for a system', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (direct:Component { name: $directName, version: '1.0.0', purl: $directPurl })
-        CREATE (transitive:Component { name: $transitiveName, version: '1.0.0', purl: $transitivePurl })
-        CREATE (devDirect:Component { name: $devDirectName, version: '1.0.0', purl: $devDirectPurl })
-        CREATE (system:System { name: $systemName })
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: true }]->(direct)
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: false }]->(transitive)
-        CREATE (system)-[:USES { scope: 'dev', isDirect: true }]->(devDirect)
-      `, {
-        directName: `${PREFIX}runtime-direct`,
-        directPurl: `pkg:npm/${PREFIX}runtime-direct@1.0.0`,
-        transitiveName: `${PREFIX}runtime-transitive`,
-        transitivePurl: `pkg:npm/${PREFIX}runtime-transitive@1.0.0`,
-        devDirectName: `${PREFIX}dev-direct`,
-        devDirectPurl: `pkg:npm/${PREFIX}dev-direct@1.0.0`,
-        systemName: `${PREFIX}filter-system`
-      })
-
-      const { data } = await repo.findAll({
-        system: `${PREFIX}filter-system`,
-        directOnly: true,
-        depScope: 'runtime'
-      })
-
-      expect(data.map(component => component.name)).toContain(`${PREFIX}runtime-direct`)
-      expect(data.map(component => component.name)).not.toContain(`${PREFIX}runtime-transitive`)
-      expect(data.map(component => component.name)).not.toContain(`${PREFIX}dev-direct`)
-    })
-
-    it('should filter to direct dependencies across all systems without a system filter', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (direct:Component { name: $directName, version: '1.0.0', purl: $directPurl })
-        CREATE (transitive:Component { name: $transitiveName, version: '1.0.0', purl: $transitivePurl })
-        CREATE (unused:Component { name: $unusedName, version: '1.0.0', purl: $unusedPurl })
-        CREATE (system:System { name: $systemName })
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: true }]->(direct)
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: false }]->(transitive)
-      `, {
-        directName: `${PREFIX}global-direct`,
-        directPurl: `pkg:npm/${PREFIX}global-direct@1.0.0`,
-        transitiveName: `${PREFIX}global-transitive`,
-        transitivePurl: `pkg:npm/${PREFIX}global-transitive@1.0.0`,
-        unusedName: `${PREFIX}global-unused`,
-        unusedPurl: `pkg:npm/${PREFIX}global-unused@1.0.0`,
-        systemName: `${PREFIX}global-filter-system`
-      })
-
-      const { data } = await repo.findAll({
-        search: `${PREFIX}global-`,
-        directOnly: true
-      })
-
-      expect(data.map(component => component.name)).toContain(`${PREFIX}global-direct`)
-      expect(data.map(component => component.name)).not.toContain(`${PREFIX}global-transitive`)
-      expect(data.map(component => component.name)).not.toContain(`${PREFIX}global-unused`)
-    })
-
-    it('should hide only dev-only direct dependencies across all systems', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (normal:Component { name: $normalName, version: '1.0.0', purl: $normalPurl })
-        CREATE (devOnly:Component { name: $devOnlyName, version: '1.0.0', purl: $devOnlyPurl })
-        CREATE (mixed:Component { name: $mixedName, version: '1.0.0', purl: $mixedPurl })
-        CREATE (devDirectTransitiveNormal:Component { name: $devDirectTransitiveNormalName, version: '1.0.0', purl: $devDirectTransitiveNormalPurl })
-        CREATE (runtimeSystem:System { name: $runtimeSystemName })
-        CREATE (devSystem:System { name: $devSystemName })
-        CREATE (runtimeSystem)-[:USES { scope: 'runtime', isDirect: true }]->(normal)
-        CREATE (devSystem)-[:USES { scope: 'dev', isDirect: true }]->(devOnly)
-        CREATE (devSystem)-[:USES { scope: 'dev', isDirect: true }]->(mixed)
-        CREATE (runtimeSystem)-[:USES { scope: 'runtime', isDirect: true }]->(mixed)
-        CREATE (devSystem)-[:USES { scope: 'dev', isDirect: true }]->(devDirectTransitiveNormal)
-        CREATE (runtimeSystem)-[:USES { scope: 'runtime', isDirect: false }]->(devDirectTransitiveNormal)
-      `, {
-        normalName: `${PREFIX}hide-dev-normal`,
-        normalPurl: `pkg:npm/${PREFIX}hide-dev-normal@1.0.0`,
-        devOnlyName: `${PREFIX}hide-dev-only`,
-        devOnlyPurl: `pkg:npm/${PREFIX}hide-dev-only@1.0.0`,
-        mixedName: `${PREFIX}hide-dev-mixed`,
-        mixedPurl: `pkg:npm/${PREFIX}hide-dev-mixed@1.0.0`,
-        devDirectTransitiveNormalName: `${PREFIX}hide-dev-transitive-normal`,
-        devDirectTransitiveNormalPurl: `pkg:npm/${PREFIX}hide-dev-transitive-normal@1.0.0`,
-        runtimeSystemName: `${PREFIX}hide-dev-runtime-system`,
-        devSystemName: `${PREFIX}hide-dev-dev-system`
-      })
-
-      const { data } = await repo.findAll({
-        search: `${PREFIX}hide-dev-`,
-        directOnly: true,
-        includeDev: false
-      })
-      const names = data.map(component => component.name)
-
-      expect(names).toContain(`${PREFIX}hide-dev-normal`)
-      expect(names).toContain(`${PREFIX}hide-dev-mixed`)
-      expect(names).not.toContain(`${PREFIX}hide-dev-only`)
-      expect(names).not.toContain(`${PREFIX}hide-dev-transitive-normal`)
+      expect(names(page)).toEqual(['one'])
+      expect(page.total).toBe(3)
     })
   })
 
   describe('[pin] findAllGrouped()', () => {
-    it('should group components by package manager, group, and name', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Component { name: $name, version: '1.0.0', packageManager: 'npm', purl: $p1, type: 'library' })
-        CREATE (:Component { name: $name, version: '1.1.0', packageManager: 'npm', purl: $p2, type: 'library' })
-      `, {
-        name: `${PREFIX}grouped-lib`,
-        p1: `pkg:npm/${PREFIX}grouped-lib@1.0.0`,
-        p2: `pkg:npm/${PREFIX}grouped-lib@1.1.0`
-      })
+    it('groups versions of one package, sorted as versions, and counts distinct systems', async () => {
+      await add.system('A')
+      await add.system('B')
+      await license('MIT', await add.component('ui', { version: '10.0.0', group: '@nuxt', usedBy: { A: {} } }))
+      await license('MIT', await add.component('ui', { version: '9.0.0', group: '@nuxt', usedBy: { A: {}, B: {} } }))
+      await add.component('ui', { version: '1.0.0', group: '@vitest', purl: 'pkg:npm/%40vitest/ui@1.0.0' })
 
-      const { data } = await repo.findAllGrouped({ search: `${PREFIX}grouped-lib` })
-      const group = data.find(component => component.name === `${PREFIX}grouped-lib`)
+      const { data, total } = await repo.findAllGrouped()
 
-      expect(group).toBeDefined()
-      expect(group!.versions).toEqual(['1.0.0', '1.1.0'])
-      expect(group!.versionDetails).toHaveLength(2)
-    })
-
-    it('should count distinct systems across all versions', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (v1:Component { name: $name, version: '1.0.0', packageManager: 'npm', purl: $p1 })
-        CREATE (v2:Component { name: $name, version: '2.0.0', packageManager: 'npm', purl: $p2 })
-        CREATE (s:System { name: $systemName })
-        CREATE (s)-[:USES]->(v1)
-        CREATE (s)-[:USES]->(v2)
-      `, {
-        name: `${PREFIX}distinct-systems`,
-        p1: `pkg:npm/${PREFIX}distinct-systems@1.0.0`,
-        p2: `pkg:npm/${PREFIX}distinct-systems@2.0.0`,
-        systemName: `${PREFIX}shared-system`
-      })
-
-      const { data } = await repo.findAllGrouped({ search: `${PREFIX}distinct-systems` })
-      const group = data.find(component => component.name === `${PREFIX}distinct-systems`)
-
-      expect(group).toBeDefined()
-      expect(group!.systemCount).toBe(1)
-      expect(group!.versionDetails.map(version => version.systemCount)).toEqual([1, 1])
-    })
-
-    it('should sort semantic versions numerically for display', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Component { name: $name, version: '10.0.0', packageManager: 'npm', purl: $p10 })
-        CREATE (:Component { name: $name, version: '2.0.0', packageManager: 'npm', purl: $p2 })
-        CREATE (:Component { name: $name, version: '1.0.0', packageManager: 'npm', purl: $p1 })
-        CREATE (:Component { name: $name, version: '3.0.0', packageManager: 'npm', purl: $p3 })
-      `, {
-        name: `${PREFIX}semver-order`,
-        p10: `pkg:npm/${PREFIX}semver-order@10.0.0`,
-        p2: `pkg:npm/${PREFIX}semver-order@2.0.0`,
-        p1: `pkg:npm/${PREFIX}semver-order@1.0.0`,
-        p3: `pkg:npm/${PREFIX}semver-order@3.0.0`
-      })
-
-      const { data } = await repo.findAllGrouped({ search: `${PREFIX}semver-order` })
-      const group = data.find(component => component.name === `${PREFIX}semver-order`)
-
-      expect(group).toBeDefined()
-      expect(group!.versions).toEqual(['1.0.0', '2.0.0', '3.0.0', '10.0.0'])
-      expect(group!.versionRange).toBe('1.0.0 - 10.0.0')
-    })
-
-    it('should paginate by unique groups', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Component { name: $nameA, version: '1.0.0', packageManager: 'npm', purl: $pA1 })
-        CREATE (:Component { name: $nameA, version: '2.0.0', packageManager: 'npm', purl: $pA2 })
-        CREATE (:Component { name: $nameB, version: '1.0.0', packageManager: 'npm', purl: $pB1 })
-      `, {
-        nameA: `${PREFIX}page-a`,
-        nameB: `${PREFIX}page-b`,
-        pA1: `pkg:npm/${PREFIX}page-a@1.0.0`,
-        pA2: `pkg:npm/${PREFIX}page-a@2.0.0`,
-        pB1: `pkg:npm/${PREFIX}page-b@1.0.0`
-      })
-
-      const { data, total } = await repo.findAllGrouped({ search: `${PREFIX}page-`, limit: 1, offset: 0 })
-
-      expect(data).toHaveLength(1)
       expect(total).toBe(2)
+      expect(data[0]).toMatchObject({
+        name: 'ui', group: '@nuxt', packageManager: 'npm', versions: ['9.0.0', '10.0.0'], versionRange: '9.0.0, 10.0.0',
+        systemCount: 2, purl: 'pkg:npm/ui', licenses: [{ id: 'MIT' }]
+      })
+      expect(data[0]!.versionDetails.map(version => version.systemCount)).toEqual([2, 1])
+      expect(data[1]).toMatchObject({ group: '@vitest', systemCount: 0 })
     })
 
-    it('should filter grouped results to direct dependencies across all systems', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (direct:Component { name: $directName, version: '1.0.0', packageManager: 'npm', purl: $directPurl })
-        CREATE (transitive:Component { name: $transitiveName, version: '1.0.0', packageManager: 'npm', purl: $transitivePurl })
-        CREATE (system:System { name: $systemName })
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: true }]->(direct)
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: false }]->(transitive)
-      `, {
-        directName: `${PREFIX}grouped-global-direct`,
-        directPurl: `pkg:npm/${PREFIX}grouped-global-direct@1.0.0`,
-        transitiveName: `${PREFIX}grouped-global-transitive`,
-        transitivePurl: `pkg:npm/${PREFIX}grouped-global-transitive@1.0.0`,
-        systemName: `${PREFIX}grouped-global-filter-system`
-      })
+    it('leaves out versions that do not match the filters, and pages by group', async () => {
+      await add.system('S')
+      await add.component('a', { version: '1.0.0', usedBy: { S: { scope: 'dev' } } })
+      await add.component('a', { version: '2.0.0', usedBy: { S: { scope: 'runtime' } } })
+      await add.component('b', { usedBy: { S: { scope: 'optional' } } })
+      await add.component('c', { usedBy: { S: { scope: 'runtime' } } })
 
-      const { data } = await repo.findAllGrouped({
-        search: `${PREFIX}grouped-global-`,
-        directOnly: true
-      })
+      const { data, total } = await repo.findAllGrouped({ includeDev: false, limit: 1 })
 
-      expect(data.map(component => component.name)).toContain(`${PREFIX}grouped-global-direct`)
-      expect(data.map(component => component.name)).not.toContain(`${PREFIX}grouped-global-transitive`)
-    })
-
-    it('should keep grouped components with normal usage when hiding dev dependencies', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (devOnly:Component { name: $devOnlyName, version: '1.0.0', packageManager: 'npm', purl: $devOnlyPurl })
-        CREATE (mixed:Component { name: $mixedName, version: '1.0.0', packageManager: 'npm', purl: $mixedPurl })
-        CREATE (runtimeSystem:System { name: $runtimeSystemName })
-        CREATE (devSystem:System { name: $devSystemName })
-        CREATE (devSystem)-[:USES { scope: 'dev', isDirect: true }]->(devOnly)
-        CREATE (devSystem)-[:USES { scope: 'dev', isDirect: true }]->(mixed)
-        CREATE (runtimeSystem)-[:USES { scope: 'runtime', isDirect: true }]->(mixed)
-      `, {
-        devOnlyName: `${PREFIX}grouped-hide-dev-only`,
-        devOnlyPurl: `pkg:npm/${PREFIX}grouped-hide-dev-only@1.0.0`,
-        mixedName: `${PREFIX}grouped-hide-dev-mixed`,
-        mixedPurl: `pkg:npm/${PREFIX}grouped-hide-dev-mixed@1.0.0`,
-        runtimeSystemName: `${PREFIX}grouped-hide-dev-runtime-system`,
-        devSystemName: `${PREFIX}grouped-hide-dev-dev-system`
-      })
-
-      const { data } = await repo.findAllGrouped({
-        search: `${PREFIX}grouped-hide-dev-`,
-        directOnly: true,
-        includeDev: false
-      })
-      const names = data.map(component => component.name)
-
-      expect(names).toContain(`${PREFIX}grouped-hide-dev-mixed`)
-      expect(names).not.toContain(`${PREFIX}grouped-hide-dev-only`)
-    })
-
-    it('should hide dev-only versions inside a grouped component', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (runtimeVersion:Component { name: $name, version: '1.0.0', packageManager: 'npm', purl: $runtimePurl })
-        CREATE (devVersion:Component { name: $name, version: '2.0.0', packageManager: 'npm', purl: $devPurl })
-        CREATE (runtimeSystem:System { name: $runtimeSystemName })
-        CREATE (devSystem:System { name: $devSystemName })
-        CREATE (runtimeSystem)-[:USES { scope: 'runtime', isDirect: true }]->(runtimeVersion)
-        CREATE (devSystem)-[:USES { scope: 'dev', isDirect: true }]->(devVersion)
-      `, {
-        name: `${PREFIX}grouped-hide-dev-version`,
-        runtimePurl: `pkg:npm/${PREFIX}grouped-hide-dev-version@1.0.0`,
-        devPurl: `pkg:npm/${PREFIX}grouped-hide-dev-version@2.0.0`,
-        runtimeSystemName: `${PREFIX}grouped-hide-dev-version-runtime-system`,
-        devSystemName: `${PREFIX}grouped-hide-dev-version-dev-system`
-      })
-
-      const { data } = await repo.findAllGrouped({
-        search: `${PREFIX}grouped-hide-dev-version`,
-        directOnly: true,
-        includeDev: false
-      })
-      const group = data.find(component => component.name === `${PREFIX}grouped-hide-dev-version`)
-
-      expect(group).toBeDefined()
-      expect(group!.versions).toEqual(['1.0.0'])
-      expect(group!.versionDetails.map(version => version.version)).not.toContain('2.0.0')
-    })
-
-    it('should hide optional-scoped npm development dependencies when hiding dev dependencies', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (optionalOnly:Component { name: $optionalOnlyName, version: '1.0.0', packageManager: 'npm', purl: $optionalOnlyPurl })
-        CREATE (runtimeOnly:Component { name: $runtimeOnlyName, version: '1.0.0', packageManager: 'npm', purl: $runtimeOnlyPurl })
-        CREATE (system:System { name: $systemName })
-        CREATE (system)-[:USES { scope: 'optional', isDirect: true }]->(optionalOnly)
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: true }]->(runtimeOnly)
-      `, {
-        optionalOnlyName: `${PREFIX}grouped-hide-optional-only`,
-        optionalOnlyPurl: `pkg:npm/${PREFIX}grouped-hide-optional-only@1.0.0`,
-        runtimeOnlyName: `${PREFIX}grouped-hide-optional-runtime`,
-        runtimeOnlyPurl: `pkg:npm/${PREFIX}grouped-hide-optional-runtime@1.0.0`,
-        systemName: `${PREFIX}grouped-hide-optional-system`
-      })
-
-      const { data } = await repo.findAllGrouped({
-        search: `${PREFIX}grouped-hide-optional-`,
-        directOnly: true,
-        includeDev: false
-      })
-      const names = data.map(component => component.name)
-
-      expect(names).toContain(`${PREFIX}grouped-hide-optional-runtime`)
-      expect(names).not.toContain(`${PREFIX}grouped-hide-optional-only`)
-    })
-
-    it('should restrict grouped components to a supplied purl list', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (risky:Component { name: $riskyName, version: '1.0.0', packageManager: 'npm', purl: $riskyPurl })
-        CREATE (normal:Component { name: $normalName, version: '1.0.0', packageManager: 'npm', purl: $normalPurl })
-        CREATE (system:System { name: $systemName })
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: true }]->(risky)
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: true }]->(normal)
-      `, {
-        riskyName: `${PREFIX}grouped-risk-filter-risky`,
-        riskyPurl: `pkg:npm/${PREFIX}grouped-risk-filter-risky@1.0.0`,
-        normalName: `${PREFIX}grouped-risk-filter-normal`,
-        normalPurl: `pkg:npm/${PREFIX}grouped-risk-filter-normal@1.0.0`,
-        systemName: `${PREFIX}grouped-risk-filter-system`
-      })
-
-      const { data } = await repo.findAllGrouped({
-        search: `${PREFIX}grouped-risk-filter-`,
-        componentPurls: [`pkg:npm/${PREFIX}grouped-risk-filter-risky@1.0.0`]
-      })
-      const names = data.map(component => component.name)
-
-      expect(names).toContain(`${PREFIX}grouped-risk-filter-risky`)
-      expect(names).not.toContain(`${PREFIX}grouped-risk-filter-normal`)
+      expect(total).toBe(2)
+      expect(data.map(group => [group.name, group.versions])).toEqual([['a', ['2.0.0']]])
     })
   })
 
   describe('[pin] findByIdentity()', () => {
-    it('should find component details by purl', async () => {
-      if (!ctx.neo4jAvailable) return
-      const purl = `pkg:npm/${PREFIX}detail-purl@1.2.3`
-      await seed(ctx.driver, `
-        CREATE (:Component {
-          name: $name,
-          version: '1.2.3',
-          packageManager: 'npm',
-          purl: $purl,
-          type: 'library',
-          description: 'Component fetched by purl'
-        })
-      `, { name: `${PREFIX}detail-purl`, purl })
+    it('returns details, systems and direct dependencies', async () => {
+      await add.system('B')
+      await add.system('A')
+      const root = await add.component('root', { usedBy: { B: { scope: 'dev' }, A: { scope: 'runtime', isDirect: false } } })
+      const agreed = await add.component('agreed', { usedBy: { A: { scope: 'runtime' }, B: { scope: 'runtime' } } })
+      const disputed = await add.component('disputed', { usedBy: { A: { scope: 'runtime' }, B: { scope: 'dev' } } })
+      await add.dependsOn(root, agreed, disputed)
 
-      const component = await repo.findByIdentity({ purl })
+      const found = await repo.findByIdentity({ purl: 'pkg:npm/root@1.0.0' })
 
-      expect(component).toMatchObject({
-        name: `${PREFIX}detail-purl`,
-        version: '1.2.3',
-        packageManager: 'npm',
-        purl,
-        type: 'library',
-        description: 'Component fetched by purl',
-        systems: [],
-        directDependencies: [],
-        eol: null
+      expect(found).toMatchObject({
+        name: 'root', systemCount: 2,
+        systems: [{ name: 'A', scope: 'runtime', isDirect: false }, { name: 'B', scope: 'dev', isDirect: true }],
+        directDependencies: [{ name: 'agreed', scope: 'runtime' }, { name: 'disputed', scope: null }]
       })
     })
 
-    it('should find component details by fallback identity when purl is unavailable', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Component {
-          name: $name,
-          version: '4.5.6',
-          packageManager: 'maven',
-          group: 'org.example',
-          purl: null,
-          type: 'framework'
-        })
-      `, { name: `${PREFIX}detail-fallback` })
+    it('falls back to name, version, group and package manager', async () => {
+      await add.component('x', { purl: null, group: 'one' })
+      await add.component('x', { purl: null, group: 'two' })
 
-      const component = await repo.findByIdentity({
-        name: `${PREFIX}detail-fallback`,
-        version: '4.5.6',
-        packageManager: 'maven',
-        group: 'org.example'
-      })
-
-      expect(component).toMatchObject({
-        name: `${PREFIX}detail-fallback`,
-        version: '4.5.6',
-        packageManager: 'maven',
-        group: 'org.example',
-        purl: null,
-        type: 'framework'
-      })
-    })
-
-    it('should include related systems, technology, licenses, hashes, and references', async () => {
-      if (!ctx.neo4jAvailable) return
-      const purl = `pkg:npm/${PREFIX}detail-rich@2.0.0`
-      await seed(ctx.driver, `
-        CREATE (c:Component {
-          name: $name,
-          version: '2.0.0',
-          packageManager: 'npm',
-          purl: $purl,
-          homepage: 'https://example.com/detail-rich'
-        })
-        CREATE (sys:System { name: $system })
-        CREATE (sys)-[:USES { scope: 'runtime', isDirect: true }]->(c)
-        CREATE (tech:Technology { name: $technology })
-        CREATE (c)-[:IS_VERSION_OF]->(tech)
-        CREATE (hash:Hash { algorithm: 'SHA-256', value: 'abc123' })
-        CREATE (c)-[:HAS_HASH]->(hash)
-        MERGE (license:License { id: 'MIT' })
-        ON CREATE SET license.name = 'MIT License', license.url = 'https://opensource.org/license/mit'
-        CREATE (c)-[:HAS_LICENSE]->(license)
-        CREATE (reference:ExternalReference { type: 'vcs', url: 'https://example.com/repo.git' })
-        CREATE (c)-[:HAS_EXTERNAL_REF]->(reference)
-      `, {
-        name: `${PREFIX}detail-rich`,
-        purl,
-        system: `${PREFIX}system-rich`,
-        technology: `${PREFIX}Technology`
-      })
-
-      const component = await repo.findByIdentity({ purl })
-
-      expect(component).toBeDefined()
-      expect(component!.technologyName).toBe(`${PREFIX}Technology`)
-      expect(component!.systemCount).toBe(1)
-      expect(component!.systems).toEqual([
-        { name: `${PREFIX}system-rich`, scope: 'runtime', isDirect: true }
-      ])
-      expect(component!.hashes).toEqual([
-        { algorithm: 'SHA-256', value: 'abc123' }
-      ])
-      expect(component!.licenses).toMatchObject([
-        {
-          id: 'MIT',
-          name: 'MIT License'
-        }
-      ])
-      expect(component!.externalReferences).toEqual([
-        { type: 'vcs', url: 'https://example.com/repo.git' }
-      ])
-    })
-
-    it('should include direct component dependencies without duplicates', async () => {
-      if (!ctx.neo4jAvailable) return
-      const purl = `pkg:npm/${PREFIX}detail-root@1.0.0`
-      await seed(ctx.driver, `
-        CREATE (root:Component {
-          name: $name,
-          version: '1.0.0',
-          packageManager: 'npm',
-          purl: $purl
-        })
-        CREATE (runtimeDep:Component {
-          name: $runtimeDep,
-          version: '2.0.0',
-          packageManager: 'npm',
-          purl: $runtimePurl
-        })
-        CREATE (ambiguousDep:Component {
-          name: $ambiguousDep,
-          version: '3.0.0',
-          packageManager: 'npm',
-          purl: $ambiguousPurl
-        })
-        CREATE (root)-[:DEPENDS_ON]->(runtimeDep)
-        CREATE (root)-[:DEPENDS_ON]->(ambiguousDep)
-        CREATE (runtimeSystemA:System { name: $runtimeSystemA })
-        CREATE (runtimeSystemB:System { name: $runtimeSystemB })
-        CREATE (ambiguousSystemA:System { name: $ambiguousSystemA })
-        CREATE (ambiguousSystemB:System { name: $ambiguousSystemB })
-        CREATE (runtimeSystemA)-[:USES { scope: 'runtime', isDirect: true }]->(runtimeDep)
-        CREATE (runtimeSystemB)-[:USES { scope: 'runtime', isDirect: true }]->(runtimeDep)
-        CREATE (ambiguousSystemA)-[:USES { scope: 'runtime', isDirect: true }]->(ambiguousDep)
-        CREATE (ambiguousSystemB)-[:USES { scope: 'dev', isDirect: true }]->(ambiguousDep)
-      `, {
-        name: `${PREFIX}detail-root`,
-        purl,
-        runtimeDep: `${PREFIX}runtime-dep`,
-        runtimePurl: `pkg:npm/${PREFIX}runtime-dep@2.0.0`,
-        ambiguousDep: `${PREFIX}ambiguous-dep`,
-        ambiguousPurl: `pkg:npm/${PREFIX}ambiguous-dep@3.0.0`,
-        runtimeSystemA: `${PREFIX}runtime-system-a`,
-        runtimeSystemB: `${PREFIX}runtime-system-b`,
-        ambiguousSystemA: `${PREFIX}ambiguous-system-a`,
-        ambiguousSystemB: `${PREFIX}ambiguous-system-b`
-      })
-
-      const component = await repo.findByIdentity({ purl })
-
-      expect(component).toBeDefined()
-      expect(component!.directDependencies.toSorted((a, b) => a.name.localeCompare(b.name))).toEqual([
-        {
-          name: `${PREFIX}ambiguous-dep`,
-          group: null,
-          version: '3.0.0',
-          packageManager: 'npm',
-          purl: `pkg:npm/${PREFIX}ambiguous-dep@3.0.0`,
-          scope: null,
-          isDirect: true
-        },
-        {
-          name: `${PREFIX}runtime-dep`,
-          group: null,
-          version: '2.0.0',
-          packageManager: 'npm',
-          purl: `pkg:npm/${PREFIX}runtime-dep@2.0.0`,
-          scope: 'runtime',
-          isDirect: true
-        }
-      ])
-    })
-
-    it('should return null when no component matches the identity', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      const component = await repo.findByIdentity({
-        name: `${PREFIX}missing`,
-        version: '0.0.1',
-        packageManager: 'npm',
-        group: null
-      })
-
-      expect(component).toBeNull()
+      const identity = { name: 'x', version: '1.0.0', packageManager: 'npm' }
+      expect((await repo.findByIdentity({ ...identity, group: 'two' }))!.group).toBe('two')
+      expect(await repo.findByIdentity(identity)).toBeNull()
     })
   })
 
   describe('[contract] findDependencies()', () => {
-    it('should return an empty dependency tree when a component has no dependencies', async () => {
-      if (!ctx.neo4jAvailable) return
-      const purl = `pkg:npm/${PREFIX}deps-empty@1.0.0`
-      await seed(ctx.driver, `
-        CREATE (:Component {
-          name: $name,
-          version: '1.0.0',
-          packageManager: 'npm',
-          purl: $purl
-        })
-      `, { name: `${PREFIX}deps-empty`, purl })
+    const walk = (name: string, filters: Partial<Parameters<ComponentRepository['findDependencies']>[1]> = {}) =>
+      repo.findDependencies({ purl: `pkg:npm/${name}@1.0.0` }, { maxDepth: 10, limit: 500, ...filters })
 
-      const result = await repo.findDependencies({ purl }, {
-        maxDepth: 10,
-        limit: 500
-      })
+    it('returns an empty tree for a component without dependencies, and null for an unknown one', async () => {
+      await add.component('leaf')
 
-      expect(result).toMatchObject({
-        dependencies: [],
-        totalCount: 0,
-        hasCircularDependencies: false,
-        truncated: false,
-        maxDepth: 10,
-        systemExists: true
+      expect(await walk('leaf')).toEqual({
+        dependencies: [], totalCount: 0, hasCircularDependencies: false, truncated: false, maxDepth: 10, systemExists: true
       })
+      expect(await walk('unknown')).toBeNull()
     })
 
-    it('should return nested transitive dependencies and flag circular branches', async () => {
-      if (!ctx.neo4jAvailable) return
-      const rootPurl = `pkg:npm/${PREFIX}deps-root@1.0.0`
-      await seed(ctx.driver, `
-        CREATE (root:Component { name: $root, version: '1.0.0', packageManager: 'npm', purl: $rootPurl })
-        CREATE (a:Component { name: $a, version: '1.0.0', packageManager: 'npm', purl: $aPurl })
-        CREATE (b:Component { name: $b, version: '1.0.0', packageManager: 'npm', purl: $bPurl })
-        CREATE (c:Component { name: $c, version: '1.0.0', packageManager: 'npm', purl: $cPurl })
-        CREATE (root)-[:DEPENDS_ON]->(a)
-        CREATE (a)-[:DEPENDS_ON]->(b)
-        CREATE (b)-[:DEPENDS_ON]->(c)
-        CREATE (c)-[:DEPENDS_ON]->(a)
-      `, {
-        root: `${PREFIX}deps-root`,
-        rootPurl,
-        a: `${PREFIX}deps-a`,
-        aPurl: `pkg:npm/${PREFIX}deps-a@1.0.0`,
-        b: `${PREFIX}deps-b`,
-        bPurl: `pkg:npm/${PREFIX}deps-b@1.0.0`,
-        c: `${PREFIX}deps-c`,
-        cPurl: `pkg:npm/${PREFIX}deps-c@1.0.0`
-      })
+    it('nests transitive dependencies and flags the component that closes a cycle', async () => {
+      const [root, a, b, c] = [await add.component('root'), await add.component('a'), await add.component('b'), await add.component('c')]
+      await add.dependsOn(root, a)
+      await add.dependsOn(a, b)
+      await add.dependsOn(b, c)
+      await add.dependsOn(c, a)
 
-      const result = await repo.findDependencies({ purl: rootPurl }, {
-        maxDepth: 5,
-        limit: 500
-      })
+      const tree = await walk('root', { maxDepth: 5 })
 
-      expect(result).toBeDefined()
-      expect(result!.hasCircularDependencies).toBe(true)
-      expect(result!.totalCount).toBe(3)
-      expect(result!.dependencies).toMatchObject([
-        {
-          name: `${PREFIX}deps-a`,
-          isDirect: true,
-          depth: 1,
-          children: [
-            {
-              name: `${PREFIX}deps-b`,
-              isDirect: false,
-              depth: 2,
-              children: [
-                {
-                  name: `${PREFIX}deps-c`,
-                  isDirect: false,
-                  depth: 3,
-                  children: [
-                    {
-                      name: `${PREFIX}deps-a`,
-                      isCircular: true,
-                      depth: 4
-                    }
-                  ]
-                }
-              ]
-            }
-          ]
-        }
-      ])
+      expect(tree).toMatchObject({ hasCircularDependencies: true, totalCount: 3, truncated: false })
+      expect(tree!.dependencies).toMatchObject([{
+        name: 'a', isDirect: true, depth: 1, children: [{
+          name: 'b', isDirect: false, depth: 2, children: [{
+            name: 'c', depth: 3, children: [{ name: 'a', isCircular: true, depth: 4, children: [] }]
+          }]
+        }]
+      }])
     })
 
-    it('should apply system boundaries and scope filtering', async () => {
-      if (!ctx.neo4jAvailable) return
-      const rootPurl = `pkg:npm/${PREFIX}scoped-root@1.0.0`
-      await seed(ctx.driver, `
-        CREATE (root:Component { name: $root, version: '1.0.0', packageManager: 'npm', purl: $rootPurl })
-        CREATE (runtimeDep:Component { name: $runtimeDep, version: '1.0.0', packageManager: 'npm', purl: $runtimeDepPurl })
-        CREATE (runtimeTransitive:Component { name: $runtimeTransitive, version: '1.0.0', packageManager: 'npm', purl: $runtimeTransitivePurl })
-        CREATE (devDep:Component { name: $devDep, version: '1.0.0', packageManager: 'npm', purl: $devDepPurl })
-        CREATE (outsideDep:Component { name: $outsideDep, version: '1.0.0', packageManager: 'npm', purl: $outsideDepPurl })
-        CREATE (system:System { name: $system })
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: true }]->(root)
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: true }]->(runtimeDep)
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: false }]->(runtimeTransitive)
-        CREATE (system)-[:USES { scope: 'dev', isDirect: true }]->(devDep)
-        CREATE (root)-[:DEPENDS_ON]->(runtimeDep)
-        CREATE (runtimeDep)-[:DEPENDS_ON]->(runtimeTransitive)
-        CREATE (root)-[:DEPENDS_ON]->(devDep)
-        CREATE (root)-[:DEPENDS_ON]->(outsideDep)
-      `, {
-        root: `${PREFIX}scoped-root`,
-        rootPurl,
-        runtimeDep: `${PREFIX}runtime-dep`,
-        runtimeDepPurl: `pkg:npm/${PREFIX}runtime-dep@1.0.0`,
-        runtimeTransitive: `${PREFIX}runtime-transitive`,
-        runtimeTransitivePurl: `pkg:npm/${PREFIX}runtime-transitive@1.0.0`,
-        devDep: `${PREFIX}dev-dep`,
-        devDepPurl: `pkg:npm/${PREFIX}dev-dep@1.0.0`,
-        outsideDep: `${PREFIX}outside-dep`,
-        outsideDepPurl: `pkg:npm/${PREFIX}outside-dep@1.0.0`,
-        system: `${PREFIX}scope-system`
-      })
+    it('stays inside the given system and scopes', async () => {
+      await add.system('S')
+      const runtime = { usedBy: { S: { scope: 'runtime' } } }
+      const root = await add.component('root', runtime)
+      const dep = await add.component('dep', runtime)
+      await add.dependsOn(root, dep, await add.component('dev', { usedBy: { S: { scope: 'dev' } } }), await add.component('outside'))
+      await add.dependsOn(dep, await add.component('deep', { usedBy: { S: { scope: 'runtime', isDirect: false } } }))
 
-      const result = await repo.findDependencies({ purl: rootPurl }, {
-        system: `${PREFIX}scope-system`,
-        scopes: ['runtime'],
-        maxDepth: 10,
-        limit: 500
-      })
+      const scoped = await walk('root', { system: 'S', scopes: ['runtime'] as never })
+      expect(scoped!.dependencies).toMatchObject([{ name: 'dep', scope: 'runtime', depth: 1, children: [{ name: 'deep', scope: 'runtime', depth: 2 }] }])
+      expect(scoped!.dependencies).toHaveLength(1)
 
-      expect(result).toBeDefined()
-      expect(result!.systemExists).toBe(true)
-      expect(result!.dependencies).toMatchObject([
-        {
-          name: `${PREFIX}runtime-dep`,
-          scope: 'runtime',
-          isDirect: true,
-          depth: 1,
-          children: [
-            {
-              name: `${PREFIX}runtime-transitive`,
-              scope: 'runtime',
-              isDirect: false,
-              depth: 2
-            }
-          ]
-        }
-      ])
+      const inSystem = await walk('root', { system: 'S' })
+      expect(inSystem!.dependencies.map(node => node.name)).toEqual(['dep', 'dev'])
     })
 
-    it('should report a missing system separately from a missing component', async () => {
-      if (!ctx.neo4jAvailable) return
-      const purl = `pkg:npm/${PREFIX}deps-system-missing@1.0.0`
-      await seed(ctx.driver, `
-        CREATE (:Component {
-          name: $name,
-          version: '1.0.0',
-          packageManager: 'npm',
-          purl: $purl
-        })
-      `, { name: `${PREFIX}deps-system-missing`, purl })
-
-      const result = await repo.findDependencies({ purl }, {
-        system: `${PREFIX}missing-system`,
-        maxDepth: 10,
-        limit: 500
-      })
-
-      expect(result).toBeDefined()
-      expect(result!.systemExists).toBe(false)
-      expect(result!.dependencies).toEqual([])
+    it('reports a missing system separately from a missing component', async () => {
+      await add.component('root')
+      expect(await walk('root', { system: 'Ghost' })).toMatchObject({ systemExists: false, dependencies: [] })
     })
   })
 
+  describe('[pin] findDependencies() limits', () => {
+    it('stops at the depth and component limits', async () => {
+      const [root, a, b] = [await add.component('root'), await add.component('a'), await add.component('b')]
+      await add.dependsOn(root, a)
+      await add.dependsOn(a, b)
+      const purl = 'pkg:npm/root@1.0.0'
+
+      expect(await repo.findDependencies({ purl }, { maxDepth: 1, limit: 500 })).toMatchObject({ totalCount: 1, truncated: false })
+      expect(await repo.findDependencies({ purl }, { maxDepth: 10, limit: 1 })).toMatchObject({ totalCount: 1, truncated: true })
+    })
+
+    it('finishes quickly when the number of paths explodes', async () => {
+      // 12 layers of 6 fully connected components: over two billion paths.
+      let above = [await add.component('root')]
+      for (let layer = 0; layer < 12; layer++) {
+        const below = await Promise.all(Array.from({ length: 6 }, (_, i) => add.component(`l${layer}-${i}`)))
+        for (const id of above) await add.dependsOn(id, ...below)
+        above = below
+      }
+
+      const tree = await repo.findDependencies({ purl: 'pkg:npm/root@1.0.0' }, { maxDepth: 10, limit: 500 })
+
+      expect(tree!.truncated).toBe(true)
+    }, 10_000)
+  })
+
   describe('[pin] findEOLCandidates()', () => {
-    it('returns EOL candidates with linked systems', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (component:Component {
-          name: $componentName,
-          version: '24.16.0',
-          packageManager: 'npm',
-          purl: $componentPurl,
-          group: '@types'
-        })
-        CREATE (system:System { name: $systemName })
-        CREATE (technology:Technology { name: $technologyName })
-        CREATE (system)-[:USES { scope: 'runtime', isDirect: true }]->(component)
-        CREATE (component)-[:IS_VERSION_OF]->(technology)
-      `, {
-        componentName: `${PREFIX}eol-node`,
-        componentPurl: `pkg:npm/${PREFIX}eol-node@24.16.0`,
-        systemName: `${PREFIX}eol-system`,
-        technologyName: `${PREFIX}Node.js`
-      })
+    it('lists only direct dependencies, with the systems that use them', async () => {
+      await add.system('B')
+      await add.system('A')
+      await add.technology('Node.js')
+      await add.component('node', { technology: 'Node.js', usedBy: { A: {}, B: {} } })
+      await add.component('transitive', { usedBy: { A: { isDirect: false } } })
 
-      const candidates = await repo.findEOLCandidates()
-      const candidate = candidates.find(item => item.name === `${PREFIX}eol-node`)
-
-      expect(candidate).toMatchObject({
-        name: `${PREFIX}eol-node`,
-        version: '24.16.0',
-        packageManager: 'npm',
-        purl: `pkg:npm/${PREFIX}eol-node@24.16.0`,
-        group: '@types',
-        technologyName: `${PREFIX}Node.js`,
-        systems: [{ name: `${PREFIX}eol-system` }]
-      })
+      expect(await repo.findEOLCandidates()).toEqual([{
+        name: 'node', version: '1.0.0', packageManager: 'npm', purl: 'pkg:npm/node@1.0.0', group: null,
+        technologyName: 'Node.js', systems: [{ name: 'A' }, { name: 'B' }]
+      }])
     })
   })
 
   describe('[contract] findVersionSprawl()', () => {
-    it('groups by technology and reports per-version distinct direct-usage system counts', async () => {
-      if (!ctx.neo4jAvailable) return
-      const techName = `${PREFIX}sprawl-react`
-      await seed(ctx.driver, `
-        CREATE (tech:Technology { name: $techName })
-        CREATE (v1:Component { name: $techName, version: '16.8.0', packageManager: 'npm', purl: $p1 })
-        CREATE (v2:Component { name: $techName, version: '17.0.2', packageManager: 'npm', purl: $p2 })
-        CREATE (v3:Component { name: $techName, version: '18.3.1', packageManager: 'npm', purl: $p3 })
-        CREATE (v1)-[:IS_VERSION_OF]->(tech)
-        CREATE (v2)-[:IS_VERSION_OF]->(tech)
-        CREATE (v3)-[:IS_VERSION_OF]->(tech)
-        CREATE (sysA:System { name: $sysA })
-        CREATE (sysB:System { name: $sysB })
-        CREATE (sysC:System { name: $sysC })
-        CREATE (sysA)-[:USES { isDirect: true }]->(v1)
-        CREATE (sysB)-[:USES { isDirect: true }]->(v1)
-        CREATE (sysB)-[:USES { isDirect: true }]->(v2)
-        CREATE (sysC)-[:USES { isDirect: false }]->(v3)
-      `, {
-        techName,
-        p1: `pkg:npm/${techName}@16.8.0`,
-        p2: `pkg:npm/${techName}@17.0.2`,
-        p3: `pkg:npm/${techName}@18.3.1`,
-        sysA: `${PREFIX}sprawl-sys-a`,
-        sysB: `${PREFIX}sprawl-sys-b`,
-        sysC: `${PREFIX}sprawl-sys-c`
-      })
+    it('counts systems per directly used version, ignoring transitive use and single versions', async () => {
+      for (const name of ['A', 'B', 'C']) await add.system(name)
+      for (const name of ['Sprawl', 'Transitive', 'Single']) await add.technology(name)
+      await add.component('s', { version: '16.0.0', technology: 'Sprawl', usedBy: { A: {}, B: {} } })
+      await add.component('s', { version: '17.0.0', technology: 'Sprawl', usedBy: { B: {} } })
+      await add.component('s', { version: '18.0.0', technology: 'Sprawl', usedBy: { C: { isDirect: false } } })
+      await add.component('t', { version: '1.0.0', technology: 'Transitive', usedBy: { A: { isDirect: false } } })
+      await add.component('t', { version: '2.0.0', technology: 'Transitive', usedBy: { A: { isDirect: false } } })
+      await add.component('o', { technology: 'Single', usedBy: { A: {} } })
 
-      const results = await repo.findVersionSprawl(2)
-      const group = results.find(r => r.technologyName === techName)
-
-      expect(group).toBeDefined()
-      expect(group!.versionCount).toBe(2)
-      expect(new Set(group!.versions)).toEqual(new Set(['16.8.0', '17.0.2']))
-      expect(group!.affectedSystemCount).toBe(2)
-
-      const breakdownByVersion = Object.fromEntries(group!.versionBreakdown.map(vb => [vb.version, vb]))
-      expect(breakdownByVersion['16.8.0'].systemCount).toBe(2)
-      expect(breakdownByVersion['17.0.2'].systemCount).toBe(1)
-      expect(breakdownByVersion['18.3.1']).toBeUndefined()
-    })
-
-    it('excludes a technology whose multiple versions are only reachable transitively', async () => {
-      if (!ctx.neo4jAvailable) return
-      const techName = `${PREFIX}sprawl-transitive-only`
-      await seed(ctx.driver, `
-        CREATE (tech:Technology { name: $techName })
-        CREATE (v1:Component { name: $techName, version: '1.0.0', packageManager: 'npm', purl: $p1 })
-        CREATE (v2:Component { name: $techName, version: '2.0.0', packageManager: 'npm', purl: $p2 })
-        CREATE (v1)-[:IS_VERSION_OF]->(tech)
-        CREATE (v2)-[:IS_VERSION_OF]->(tech)
-        CREATE (sys:System { name: $sysName })
-        CREATE (sys)-[:USES { isDirect: false }]->(v1)
-        CREATE (sys)-[:USES { isDirect: false }]->(v2)
-      `, {
-        techName,
-        p1: `pkg:npm/${techName}@1.0.0`,
-        p2: `pkg:npm/${techName}@2.0.0`,
-        sysName: `${PREFIX}sprawl-transitive-sys`
-      })
-
-      const results = await repo.findVersionSprawl(2)
-
-      expect(results.find(r => r.technologyName === techName)).toBeUndefined()
-    })
-
-    it('excludes technologies below the minimum version threshold', async () => {
-      if (!ctx.neo4jAvailable) return
-      const techName = `${PREFIX}sprawl-single-version`
-      await seed(ctx.driver, `
-        CREATE (tech:Technology { name: $techName })
-        CREATE (v1:Component { name: $techName, version: '1.0.0', packageManager: 'npm', purl: $p1 })
-        CREATE (v1)-[:IS_VERSION_OF]->(tech)
-      `, {
-        techName,
-        p1: `pkg:npm/${techName}@1.0.0`
-      })
-
-      const results = await repo.findVersionSprawl(2)
-
-      expect(results.find(r => r.technologyName === techName)).toBeUndefined()
+      expect(await repo.findVersionSprawl(2)).toEqual([{
+        technologyName: 'Sprawl', versions: ['16.0.0', '17.0.0'], versionCount: 2, affectedSystemCount: 2,
+        versionBreakdown: [
+          { version: '16.0.0', systemCount: 2, systems: ['A', 'B'] },
+          { version: '17.0.0', systemCount: 1, systems: ['B'] }
+        ]
+      }])
     })
   })
 
   describe('[contract] getLinkSuggestions() / dismissLink() / undismissLink()', () => {
-    // Regression coverage for the bare-name collision bug: unrelated packages that
-    // happen to share a name across npm scopes (e.g. @nuxt/ui vs @vitest/ui) must
-    // surface as distinct suggestions and be dismissible/linkable independently.
-    async function seedScopedNameCollision() {
-      const componentName = `${PREFIX}ui`
-      await seed(ctx.driver, `
-        CREATE (c1:Component { name: $componentName, version: '4.10.0', packageManager: 'npm', group: '@nuxt', purl: $purl1 })
-        CREATE (c2:Component { name: $componentName, version: '4.1.10', packageManager: 'npm', group: '@vitest', purl: $purl2 })
-        CREATE (s1:System { name: $sys1 })-[:USES { isDirect: true }]->(c1)
-        CREATE (s2:System { name: $sys2 })-[:USES { isDirect: true }]->(c2)
-      `, {
-        componentName,
-        purl1: `pkg:npm/%40nuxt/${componentName}@4.10.0`,
-        purl2: `pkg:npm/%40vitest/${componentName}@4.1.10`,
-        sys1: `${PREFIX}sys-1`,
-        sys2: `${PREFIX}sys-2`
-      })
-      return componentName
-    }
-
-    it('getLinkSuggestions should list components sharing a bare name but differing group as separate suggestions', async () => {
-      if (!ctx.neo4jAvailable) return
-      const componentName = await seedScopedNameCollision()
-
-      const { data } = await repo.getLinkSuggestions(0, 50, componentName)
-      const matches = data.filter(s => s.name === componentName)
-
-      expect(matches).toHaveLength(2)
-      expect(matches.map(m => m.group).sort()).toEqual(['@nuxt', '@vitest'])
+    beforeEach(async () => {
+      if (!ctx.available) return
+      await add.system('S')
+      await add.component('ui', { group: '@nuxt', purl: 'pkg:npm/%40nuxt/ui@4.0.0', version: '4.0.0', usedBy: { S: {} } })
+      await add.component('ui', { group: '@vitest', purl: 'pkg:npm/%40vitest/ui@4.1.0', version: '4.1.0', usedBy: { S: {} } })
     })
 
-    it('dismissLink should only dismiss the component matching the given group, not others sharing its bare name', async () => {
-      if (!ctx.neo4jAvailable) return
-      const componentName = await seedScopedNameCollision()
+    it('treats packages that share a bare name as separate', async () => {
+      const nuxt = { name: 'ui', group: '@nuxt', packageManager: 'npm' }
+      expect((await repo.getLinkSuggestions(0, 50, 'UI')).data.map(row => row.group)).toEqual(['@nuxt', '@vitest'])
 
-      await repo.dismissLink({ name: componentName, group: '@nuxt', packageManager: 'npm' })
+      await repo.dismissLink(nuxt)
+      const left = await repo.getLinkSuggestions(0, 50)
+      expect(left.data.map(row => row.group)).toEqual(['@vitest'])
+      expect(left.total).toBe(1)
 
-      const { records } = await session.run(
-        `MATCH (c:Component {name: $componentName}) RETURN c.group AS group, c.linkDismissedAt AS dismissedAt`,
-        { componentName }
-      )
-      const byGroup = new Map(records.map(r => [r.get('group'), r.get('dismissedAt')]))
-      expect(byGroup.get('@nuxt')).not.toBeNull()
-      expect(byGroup.get('@vitest')).toBeNull()
-    })
-
-    it('undismissLink should only restore the component matching the given group, not others sharing its bare name', async () => {
-      if (!ctx.neo4jAvailable) return
-      const componentName = await seedScopedNameCollision()
-
-      await repo.dismissLink({ name: componentName, group: '@nuxt', packageManager: 'npm' })
-      await repo.dismissLink({ name: componentName, group: '@vitest', packageManager: 'npm' })
-      await repo.undismissLink({ name: componentName, group: '@nuxt', packageManager: 'npm' })
-
-      const { records } = await session.run(
-        `MATCH (c:Component {name: $componentName}) RETURN c.group AS group, c.linkDismissedAt AS dismissedAt`,
-        { componentName }
-      )
-      const byGroup = new Map(records.map(r => [r.get('group'), r.get('dismissedAt')]))
-      expect(byGroup.get('@nuxt')).toBeNull()
-      expect(byGroup.get('@vitest')).not.toBeNull()
+      await repo.dismissLink({ ...nuxt, group: '@vitest' })
+      await repo.undismissLink(nuxt)
+      const dismissed = await repo.getDismissedLinks(0, 50)
+      expect(dismissed.data.map(row => row.group)).toEqual(['@vitest'])
+      expect(dismissed.total).toBe(1)
+      expect(new Date(dismissed.data[0]!.dismissedAt).toISOString()).toBe(dismissed.data[0]!.dismissedAt)
     })
   })
 
-  describe('[contract] deleteOrphanedSatellites()', () => {
-    it('should delete Hash, ExternalReference, and HealthSnapshot nodes with no relationships', async () => {
-      if (!ctx.neo4jAvailable) return
-      const purl = `${PREFIX}pkg:npm/orphan-satellites@1.0.0`
-      await seed(ctx.driver, `
-        CREATE (:Hash { algorithm: 'sha256', value: $name })
-        CREATE (:ExternalReference { type: 'vcs', url: $name })
-        CREATE (:HealthSnapshot { componentPurl: $purl })
-      `, { name: `${PREFIX}orphan`, purl })
+  describe('[pin] getLinkSuggestions() matching', () => {
+    it('suggests exact names first, then partial ones, once per package', async () => {
+      await add.system('S')
+      for (const name of ['React Native', 'React']) await add.technology(name)
+      await add.component('zzz', { usedBy: { S: {} } })
+      await add.component('react', { version: '17.0.0', usedBy: { S: {} } })
+      await add.component('react', { version: '18.0.0', usedBy: { S: {} } })
+      await add.component('claimed', { technology: 'React', usedBy: { S: {} } })
+      await add.component('transitive', { usedBy: { S: { isDirect: false } } })
 
-      const result = await repo.deleteOrphanedSatellites()
+      const { data, total } = await repo.getLinkSuggestions(0, 50)
 
-      expect(result.hashes).toBeGreaterThanOrEqual(1)
-      expect(result.externalReferences).toBeGreaterThanOrEqual(1)
-      expect(result.healthSnapshots).toBeGreaterThanOrEqual(1)
-
-      const remaining = await session.run(
-        `MATCH (h:Hash { value: $name }) RETURN h`,
-        { name: `${PREFIX}orphan` }
-      )
-      expect(remaining.records.length).toBe(0)
-    })
-
-    it('should not delete satellite nodes still attached to a Component', async () => {
-      if (!ctx.neo4jAvailable) return
-      const compName = `${PREFIX}attached-comp`
-      const purl = `${PREFIX}pkg:npm/${compName}@1.0.0`
-      await seed(ctx.driver, `
-        CREATE (c:Component { name: $compName, version: '1.0.0', purl: $purl })
-        CREATE (h:Hash { algorithm: 'sha256', value: $name })
-        CREATE (er:ExternalReference { type: 'vcs', url: $name })
-        CREATE (hs:HealthSnapshot { componentPurl: $purl })
-        CREATE (c)-[:HAS_HASH]->(h)
-        CREATE (c)-[:HAS_EXTERNAL_REF]->(er)
-        CREATE (c)-[:HAS_HEALTH_SNAPSHOT]->(hs)
-      `, { compName, purl, name: `${PREFIX}attached` })
-
-      await repo.deleteOrphanedSatellites()
-
-      const remaining = await session.run(
-        `MATCH (h:Hash { value: $name }) RETURN h`,
-        { name: `${PREFIX}attached` }
-      )
-      expect(remaining.records.length).toBe(1)
+      expect(total).toBe(2)
+      expect(data).toMatchObject([
+        { name: 'react', purlName: 'react', suggestedTechnologies: ['React', 'React Native'], hasExactMatch: true },
+        { name: 'zzz', suggestedTechnologies: [], hasExactMatch: false }
+      ])
     })
   })
 
+  describe('[contract] deleteOrphaned()', () => {
+    it('deletes unused, unclaimed components with their details, and nothing else', async () => {
+      await add.system('S')
+      await add.technology('T')
+      await add.component('used', { usedBy: { S: {} } })
+      await add.component('claimed', { technology: 'T' })
+      const orphan = await add.component('orphan')
+      await ctx.db.insert(componentHashes).values({ componentId: orphan, algorithm: 'SHA-1', value: 'x' })
+
+      expect(await repo.deleteOrphaned()).toBe(1)
+      expect(names(await repo.findAll())).toEqual(['claimed', 'used'])
+      expect(await ctx.db.$count(componentHashes)).toBe(0)
+    })
+
+    it('cannot delete a component that a system uses', async () => {
+      await add.system('S')
+      const id = await add.component('used', { usedBy: { S: {} } })
+
+      await expect(ctx.db.delete(components).where(eq(components.id, id))).rejects.toThrow()
+    })
+  })
 })

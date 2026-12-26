@@ -1,11 +1,12 @@
-import { BaseRepository } from './base.repository'
-import type { Record as Neo4jRecord } from 'neo4j-driver'
-import neo4j from 'neo4j-driver'
+import { and, asc, desc, eq, getTableColumns, inArray, notExists, sql } from 'drizzle-orm'
+import { advisories, componentAdvisories, components, healthRefreshJobItems, healthRefreshJobs, healthSnapshots } from '../database/schema'
 import type { HealthDashboardSummary } from '~~/types/api'
-import { loadQuery, injectPlaceholder } from '../utils/query-loader'
+import { asUuid, chunk, containsText, BaseRepository, toIso } from './base.repository'
 
 export type HealthRefreshJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+
 export type HealthRefreshJobItemStatus = 'pending' | 'running' | 'refreshed' | 'failed' | 'skipped'
+
 export type HealthRefreshTrigger = 'sbom_import' | 'scheduled' | 'manual'
 
 export interface HealthRefreshJob {
@@ -78,47 +79,23 @@ export interface FindAllHealthRefreshJobsParams {
   search?: string
 }
 
-function intValue(value: unknown): number {
-  if (typeof value === 'number') return value
-  if (value && typeof value === 'object' && 'toNumber' in value && typeof value.toNumber === 'function') {
-    return value.toNumber()
-  }
-  return 0
-}
+
+type JobRow = typeof healthRefreshJobs.$inferSelect
+type ItemRow = typeof healthRefreshJobItems.$inferSelect
+
+const itemOf = (jobId: string, itemId: string) =>
+  and(eq(healthRefreshJobItems.jobId, asUuid(jobId)), eq(healthRefreshJobItems.id, asUuid(itemId)))
 
 export class HealthRefreshRepository extends BaseRepository {
   async getDashboardSummary(staleAfterDays = 7): Promise<HealthDashboardSummary> {
-    const [
-      vulnerabilityExposure,
-      vulnerabilityAffectedSystems,
-      advisoryHotspots,
-      refreshCoverage,
-      failedItems,
-      criticalSystemsAtRisk,
-      eolExposure
-    ] = await Promise.all([
+    const [vulnerabilityExposure, advisoryHotspots, refreshCoverage, criticalSystemsAtRisk, eolExposure] = await Promise.all([
       this.getVulnerabilityExposure(),
-      this.getVulnerabilityAffectedSystems(),
       this.getAdvisoryHotspots(),
       this.getRefreshCoverage(staleAfterDays),
-      this.getRecentFailedItems(),
       this.getCriticalSystemsAtRisk(),
       this.getEolExposure()
     ])
-
-    return {
-      vulnerabilityExposure: {
-        ...vulnerabilityExposure,
-        affectedSystems: vulnerabilityAffectedSystems
-      },
-      advisoryHotspots,
-      refreshCoverage: {
-        ...refreshCoverage,
-        failedItems
-      },
-      criticalSystemsAtRisk,
-      eolExposure
-    }
+    return { vulnerabilityExposure, advisoryHotspots, refreshCoverage, criticalSystemsAtRisk, eolExposure }
   }
 
   async enqueueForSystem(systemName: string, correlationId: string | null = null, trigger: HealthRefreshTrigger = 'sbom_import'): Promise<string> {
@@ -129,257 +106,282 @@ export class HealthRefreshRepository extends BaseRepository {
     return await this.enqueue(trigger, null, null)
   }
 
-  private async enqueue(trigger: HealthRefreshTrigger, systemName: string | null, correlationId: string | null): Promise<string> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/enqueue.cypher'), { trigger, systemName, correlationId })
-
-    const id = records[0]?.get('id')
-    if (!id) throw new Error('Failed to enqueue health refresh job')
-    return id
-  }
-
+  /** The oldest queued job. Two callers never get the same one. */
   async claimNextQueuedJob(): Promise<string | null> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/claim-next-queued-job.cypher'))
-
-    return records[0]?.get('id') ?? null
+    const next = this.db.select({ id: healthRefreshJobs.id }).from(healthRefreshJobs)
+      .where(eq(healthRefreshJobs.status, 'queued'))
+      .orderBy(healthRefreshJobs.createdAt, healthRefreshJobs.id)
+      .limit(1).for('update', { skipLocked: true })
+    const [job] = await this.db.update(healthRefreshJobs)
+      .set({ status: 'running', startedAt: sql`coalesce(${healthRefreshJobs.startedAt}, now())`, error: null })
+      .where(eq(healthRefreshJobs.id, sql`(${next})`))
+      .returning({ id: healthRefreshJobs.id })
+    return job?.id ?? null
   }
 
   async findById(id: string): Promise<HealthRefreshJob | null> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/find-by-id.cypher'), { id })
-
-    if (records.length === 0) return null
-    return this.mapJob(records[0]!)
+    const [job] = await this.db.select().from(healthRefreshJobs).where(eq(healthRefreshJobs.id, asUuid(id)))
+    if (!job) return null
+    const items = await this.db.select().from(healthRefreshJobItems).where(eq(healthRefreshJobItems.jobId, job.id))
+      .orderBy(healthRefreshJobItems.componentName, healthRefreshJobItems.componentVersion, healthRefreshJobItems.id)
+    return { ...toSummary(job), correlationId: job.correlationId, items: items.map(toItem) }
   }
 
   async getStatus(id: string): Promise<HealthRefreshJobStatus | null> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/get-status.cypher'), { id })
-
-    if (records.length === 0) return null
-    return records[0]!.get('status') as HealthRefreshJobStatus
+    const [job] = await this.db.select({ status: healthRefreshJobs.status }).from(healthRefreshJobs)
+      .where(eq(healthRefreshJobs.id, asUuid(id)))
+    return job?.status ?? null
   }
 
-  /** Paginated, filterable job listing for the admin monitoring view. */
   async findAll(params: FindAllHealthRefreshJobsParams = {}): Promise<{ total: number; jobs: HealthRefreshJobSummary[] }> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/find-all.cypher'), {
-      statuses: params.statuses && params.statuses.length > 0 ? params.statuses : null,
-      search: params.search?.trim() || null,
-      skip: neo4j.int(params.skip ?? 0),
-      limit: neo4j.int(params.limit ?? 20)
-    })
-
-    if (records.length === 0) return { total: 0, jobs: [] }
-
-    const record = records[0]!
-    const rawJobs = (record.get('jobs') || []) as Array<{ properties: Record<string, unknown> }>
-
-    return {
-      total: intValue(record.get('total')),
-      jobs: rawJobs.map(job => this.mapJobSummary(job.properties))
-    }
+    const search = params.search?.trim()
+    const where = and(
+      params.statuses?.length ? inArray(healthRefreshJobs.status, params.statuses) : undefined,
+      search ? containsText(healthRefreshJobs.systemName, search) : undefined
+    )
+    const [jobs, total] = await Promise.all([
+      this.db.select().from(healthRefreshJobs).where(where)
+        .orderBy(desc(healthRefreshJobs.createdAt), asc(healthRefreshJobs.id))
+        .limit(params.limit ?? 20).offset(params.skip ?? 0),
+      this.db.$count(healthRefreshJobs, where)
+    ])
+    return { total, jobs: jobs.map(toSummary) }
   }
 
   async getPendingItems(jobId: string, limit = 25): Promise<HealthRefreshJobItem[]> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/get-pending-items.cypher'), { jobId, limit })
-
-    return records.map(record => this.mapItem(record.get('item').properties))
+    const items = await this.db.select().from(healthRefreshJobItems)
+      .where(and(eq(healthRefreshJobItems.jobId, asUuid(jobId)), eq(healthRefreshJobItems.status, 'pending')))
+      .orderBy(healthRefreshJobItems.componentName, healthRefreshJobItems.componentVersion, healthRefreshJobItems.id)
+      .limit(limit)
+    return items.map(toItem)
   }
 
   async markItemRunning(jobId: string, itemId: string): Promise<void> {
-    await this.executeQuery(await loadQuery('health-refresh/mark-item-running.cypher'), { jobId, itemId })
+    await this.db.update(healthRefreshJobItems)
+      .set({ status: 'running', startedAt: sql`coalesce(${healthRefreshJobItems.startedAt}, now())`, errorSummary: null })
+      .where(itemOf(jobId, itemId))
   }
 
-  async markItemFinished(
-    jobId: string,
+  async markItemFinished(jobId: string,
     itemId: string,
     status: Exclude<HealthRefreshJobItemStatus, 'pending' | 'running'>,
     updates: {
       failedSources?: string[]
       failedFields?: string[]
       errorSummary?: string | null
-    } = {}
-  ): Promise<void> {
-    await this.executeQuery(await loadQuery('health-refresh/mark-item-finished.cypher'), {
-      jobId,
-      itemId,
-      status,
-      failedSources: updates.failedSources ?? [],
-      failedFields: updates.failedFields ?? [],
-      errorSummary: updates.errorSummary ?? null
+    } = {}): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const finished = await tx.update(healthRefreshJobItems).set({
+        status,
+        failedSources: updates.failedSources ?? [],
+        failedFields: updates.failedFields ?? [],
+        errorSummary: updates.errorSummary ?? null,
+        finishedAt: sql`now()`
+      }).where(itemOf(jobId, itemId)).returning({ id: healthRefreshJobItems.id })
+      if (finished.length === 0) return
+      await tx.update(healthRefreshJobs).set({
+        completedItems: sql`${healthRefreshJobs.completedItems} + 1`,
+        failedItems: status === 'failed' ? sql`${healthRefreshJobs.failedItems} + 1` : undefined
+      }).where(eq(healthRefreshJobs.id, asUuid(jobId)))
     })
   }
 
   async markJobCompletedIfDone(jobId: string): Promise<void> {
-    await this.executeQuery(await loadQuery('health-refresh/mark-job-completed-if-done.cypher'), { jobId })
+    const items = eq(healthRefreshJobItems.jobId, healthRefreshJobs.id)
+    await this.db.update(healthRefreshJobs).set({
+      status: 'completed',
+      finishedAt: sql`now()`,
+      completedItems: sql`(select count(*) from ${healthRefreshJobItems} where ${items})`
+    }).where(and(
+      eq(healthRefreshJobs.id, asUuid(jobId)),
+      notExists(this.db.select({ one: sql`1` }).from(healthRefreshJobItems)
+        .where(and(items, inArray(healthRefreshJobItems.status, ['pending', 'running']))))
+    ))
   }
 
   async markJobFailed(jobId: string, error: string): Promise<void> {
-    await this.executeQuery(await loadQuery('health-refresh/mark-job-failed.cypher'), { jobId, error })
+    await this.db.update(healthRefreshJobs).set({ status: 'failed', finishedAt: sql`now()`, error })
+      .where(eq(healthRefreshJobs.id, asUuid(jobId)))
   }
 
-  /** Only transitions jobs still in `queued`/`running` — a no-op on already-finished jobs. */
   async markCancelled(id: string): Promise<void> {
-    await this.executeQuery(await loadQuery('health-refresh/mark-cancelled.cypher'), { id })
+    await this.db.update(healthRefreshJobs).set({ status: 'cancelled', finishedAt: sql`now()`, error: 'Cancelled by admin' })
+      .where(and(eq(healthRefreshJobs.id, asUuid(id)), inArray(healthRefreshJobs.status, ['queued', 'running'])))
   }
 
-  /** Marks any not-yet-finished items as skipped once their job is cancelled. */
   async cancelPendingItems(jobId: string): Promise<void> {
-    await this.executeQuery(await loadQuery('health-refresh/cancel-pending-items.cypher'), { jobId })
+    await this.db.update(healthRefreshJobItems)
+      .set({ status: 'skipped', finishedAt: sql`coalesce(${healthRefreshJobItems.finishedAt}, now())` })
+      .where(and(eq(healthRefreshJobItems.jobId, asUuid(jobId)), inArray(healthRefreshJobItems.status, ['pending', 'running'])))
   }
 
   async delete(id: string): Promise<void> {
-    await this.executeQuery(await loadQuery('health-refresh/delete-job.cypher'), { id })
+    await this.db.delete(healthRefreshJobs).where(eq(healthRefreshJobs.id, asUuid(id)))
   }
 
+  /** Values that aren't given keep what the source last reported. Advisories, when given, replace the old ones. */
   async upsertHealthSnapshot(update: HealthSnapshotUpdate): Promise<void> {
-    const setClauses = Object.keys(update.values).map(key => `h.${key} = $values.${key}`)
-    if (setClauses.length === 0 && update.advisories === undefined) return
+    const values = snapshotValues(update.values)
+    if (Object.keys(values).length === 0 && update.advisories === undefined) return
 
-    const snapshotSet = setClauses.length > 0 ? `SET ${setClauses.join(',\n          ')}` : ''
-    const advisoryQuery = update.advisories === undefined
-      ? ''
-      : await loadQuery('health-refresh/advisory-subquery.cypher')
+    await this.db.transaction(async (tx) => {
+      const [component] = await tx.select({ id: components.id }).from(components)
+        .where(eq(components.purl, update.componentPurl)).for('key share')
+      if (!component) return
 
-    let query = await loadQuery('health-refresh/upsert-health-snapshot.cypher')
-    query = injectPlaceholder(query, 'SNAPSHOT_SET', snapshotSet)
-    query = injectPlaceholder(query, 'ADVISORY_QUERY', advisoryQuery)
+      const insert = tx.insert(healthSnapshots).values({ ...values, componentId: component.id })
+      await (Object.keys(values).length === 0
+        ? insert.onConflictDoNothing()
+        : insert.onConflictDoUpdate({ target: healthSnapshots.componentId, set: values }))
+      if (update.advisories === undefined) return
 
-    await this.executeQuery(query, {
-      componentPurl: update.componentPurl,
-      componentName: update.componentName,
-      values: update.values,
-      advisories: update.advisories ?? []
+      await tx.delete(componentAdvisories).where(eq(componentAdvisories.componentId, component.id))
+      // Sorted, so that jobs updating the same advisories can't deadlock.
+      const found = [...new Map(update.advisories.map(advisory => [advisory.id, advisory])).values()]
+        .sort((a, b) => (a.id < b.id ? -1 : 1))
+      for (const advisory of found) {
+        const row = {
+          ...advisory,
+          publishedAt: advisory.publishedAt ? new Date(advisory.publishedAt) : null,
+          modifiedAt: advisory.modifiedAt ? new Date(advisory.modifiedAt) : null
+        }
+        await tx.insert(advisories).values(row).onConflictDoUpdate({ target: advisories.id, set: row })
+      }
+      for (const batch of chunk(found)) {
+        await tx.insert(componentAdvisories).values(batch.map(({ id }) => ({ componentId: component.id, advisoryId: id })))
+      }
     })
   }
 
-  private mapJob(record: Neo4jRecord): HealthRefreshJob {
-    const job = record.get('job')
-    const rawItems = (record.get('items') || []) as Array<{ properties?: Record<string, unknown> } | null>
-    const items = rawItems
-      .filter((item): item is { properties: Record<string, unknown> } => Boolean(item?.properties))
-      .map(item => this.mapItem(item.properties))
-
-    return {
-      id: job.properties.id,
-      status: job.properties.status,
-      trigger: job.properties.trigger,
-      systemName: job.properties.systemName ?? null,
-      totalItems: intValue(job.properties.totalItems),
-      completedItems: intValue(job.properties.completedItems),
-      failedItems: intValue(job.properties.failedItems),
-      createdAt: job.properties.createdAt?.toString() || '',
-      startedAt: job.properties.startedAt?.toString() || null,
-      finishedAt: job.properties.finishedAt?.toString() || null,
-      error: job.properties.error || null,
-      correlationId: job.properties.correlationId || null,
-      items
-    }
+  /** One item for every component in use, by the given system or by any. */
+  private async enqueue(trigger: HealthRefreshTrigger, systemName: string | null, correlationId: string | null): Promise<string> {
+    return await this.db.transaction(async (tx) => {
+      const [job] = await tx.insert(healthRefreshJobs).values({ trigger, systemName, correlationId }).returning({ id: healthRefreshJobs.id })
+      const { count } = await tx.execute(sql`
+        insert into health_refresh_job_items (job_id, component_purl, component_name, component_version, package_manager)
+        select ${job!.id}, c.purl, c.name, c.version, c.package_manager
+        from components c
+        where c.purl is not null and exists (
+          select 1 from system_components u join systems s on s.id = u.system_id
+          where u.component_id = c.id ${systemName === null ? sql`` : sql`and s.name = ${systemName}`}
+        )
+      `)
+      await tx.update(healthRefreshJobs).set({ totalItems: count }).where(eq(healthRefreshJobs.id, job!.id))
+      return job!.id
+    })
   }
 
-  private mapJobSummary(job: Record<string, unknown>): HealthRefreshJobSummary {
-    return {
-      id: job.id as string,
-      status: job.status as HealthRefreshJobStatus,
-      trigger: job.trigger as HealthRefreshTrigger,
-      systemName: (job.systemName as string | null | undefined) ?? null,
-      totalItems: intValue(job.totalItems),
-      completedItems: intValue(job.completedItems),
-      failedItems: intValue(job.failedItems),
-      createdAt: job.createdAt?.toString() || '',
-      startedAt: job.startedAt?.toString() || null,
-      finishedAt: job.finishedAt?.toString() || null,
-      error: (job.error as string | null | undefined) ?? null
-    }
-  }
-
-  private mapItem(item: Record<string, unknown>): HealthRefreshJobItem {
-    return {
-      id: item.id as string,
-      componentPurl: item.componentPurl as string,
-      componentName: item.componentName as string,
-      componentVersion: item.componentVersion as string,
-      packageManager: (item.packageManager as string | null | undefined) ?? null,
-      status: item.status as HealthRefreshJobItemStatus,
-      failedSources: (item.failedSources as string[] | null | undefined) ?? [],
-      failedFields: (item.failedFields as string[] | null | undefined) ?? [],
-      errorSummary: (item.errorSummary as string | null | undefined) ?? null,
-      startedAt: item.startedAt?.toString() || null,
-      finishedAt: item.finishedAt?.toString() || null
-    }
-  }
-
-  private async getVulnerabilityExposure(): Promise<Omit<HealthDashboardSummary['vulnerabilityExposure'], 'affectedSystems'>> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/get-vulnerability-exposure.cypher'))
-    const record = records[0]
-    return {
-      vulnerableComponents: intValue(record?.get('vulnerableComponents')),
-      criticalComponents: intValue(record?.get('criticalComponents')),
-      highComponents: intValue(record?.get('highComponents')),
-      criticalVulnerabilities: intValue(record?.get('criticalVulnerabilities')),
-      highVulnerabilities: intValue(record?.get('highVulnerabilities'))
-    }
-  }
-
-  private async getVulnerabilityAffectedSystems(): Promise<number> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/get-vulnerability-affected-systems.cypher'))
-    return intValue(records[0]?.get('affectedSystems'))
+  private async getVulnerabilityExposure(): Promise<HealthDashboardSummary['vulnerabilityExposure']> {
+    const [row] = await this.db.execute<HealthDashboardSummary['vulnerabilityExposure']>(sql`
+      select
+        (count(*) filter (where vulnerability_total > 0))::int as "vulnerableComponents",
+        (count(*) filter (where vulnerability_critical > 0))::int as "criticalComponents",
+        (count(*) filter (where vulnerability_high > 0))::int as "highComponents",
+        coalesce(sum(vulnerability_critical), 0)::int as "criticalVulnerabilities",
+        coalesce(sum(vulnerability_high), 0)::int as "highVulnerabilities",
+        (
+          select count(distinct u.system_id)::int from system_components u
+          join health_snapshots h on h.component_id = u.component_id
+          where u.is_direct and h.vulnerability_total > 0
+        ) as "affectedSystems"
+      from health_snapshots
+    `)
+    return { ...row! }
   }
 
   private async getAdvisoryHotspots(): Promise<HealthDashboardSummary['advisoryHotspots']> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/get-advisory-hotspots.cypher'))
-
-    return records.map(record => ({
-      id: record.get('id'),
-      aliases: record.get('aliases') ?? [],
-      summary: record.get('summary') ?? null,
-      cvssScore: record.get('cvssScore') ?? null,
-      affectedComponents: intValue(record.get('affectedComponents')),
-      affectedSystems: intValue(record.get('affectedSystems'))
-    }))
+    const rows = await this.db.execute<HealthDashboardSummary['advisoryHotspots'][number]>(sql`
+      select a.id, a.aliases, a.summary, a.cvss_score as "cvssScore",
+        count(distinct ca.component_id)::int as "affectedComponents",
+        count(distinct u.system_id)::int as "affectedSystems"
+      from advisories a
+      join component_advisories ca on ca.advisory_id = a.id
+      left join system_components u on u.component_id = ca.component_id and u.is_direct
+      group by a.id
+      order by "affectedSystems" desc, "affectedComponents" desc, coalesce(a.cvss_score, 0) desc, a.id
+      limit 3
+    `)
+    return [...rows]
   }
 
-  private async getRefreshCoverage(staleAfterDays: number): Promise<Omit<HealthDashboardSummary['refreshCoverage'], 'failedItems'>> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/get-refresh-coverage.cypher'), { staleAfterDays })
-    const record = records[0]
-    return {
-      totalComponents: intValue(record?.get('totalComponents')),
-      refreshedComponents: intValue(record?.get('refreshedComponents')),
-      staleComponents: intValue(record?.get('staleComponents')),
-      neverCheckedComponents: intValue(record?.get('neverCheckedComponents'))
-    }
-  }
-
-  private async getRecentFailedItems(): Promise<number> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/get-recent-failed-items.cypher'))
-    return intValue(records[0]?.get('failedItems'))
+  private async getRefreshCoverage(staleAfterDays: number): Promise<HealthDashboardSummary['refreshCoverage']> {
+    // least() ignores nulls, i.e. sources that were never checked.
+    const [row] = await this.db.execute<HealthDashboardSummary['refreshCoverage']>(sql`
+      select
+        count(*)::int as "totalComponents",
+        count(refresh.oldest)::int as "refreshedComponents",
+        (count(*) filter (where refresh.oldest < now() - make_interval(days => ${staleAfterDays})))::int as "staleComponents",
+        (count(*) - count(refresh.oldest))::int as "neverCheckedComponents",
+        (
+          select count(*)::int from health_refresh_job_items i
+          where i.status = 'failed' and (i.finished_at is null or i.finished_at >= now() - interval '1 day')
+        ) as "failedItems"
+      from (select distinct component_id from system_components where is_direct) direct
+      left join lateral (
+        select least(h.eol_refreshed_at, h.vulnerability_refreshed_at, h.maintenance_refreshed_at, h.security_score_refreshed_at) as oldest
+        from health_snapshots h where h.component_id = direct.component_id
+      ) refresh on true
+    `)
+    return { ...row! }
   }
 
   private async getCriticalSystemsAtRisk(): Promise<HealthDashboardSummary['criticalSystemsAtRisk']> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/get-critical-systems-at-risk.cypher'))
-    const record = records[0]
-    return {
-      systems: intValue(record?.get('systems')),
-      criticalSystems: intValue(record?.get('criticalSystems')),
-      highSystems: intValue(record?.get('highSystems')),
-      affectedComponents: intValue(record?.get('affectedComponents'))
-    }
+    const [row] = await this.db.execute<HealthDashboardSummary['criticalSystemsAtRisk']>(sql`
+      select
+        count(distinct s.id)::int as systems,
+        (count(distinct s.id) filter (where lower(s.business_criticality) = 'critical'))::int as "criticalSystems",
+        (count(distinct s.id) filter (where lower(s.business_criticality) = 'high'))::int as "highSystems",
+        count(distinct u.component_id)::int as "affectedComponents"
+      from systems s
+      join system_components u on u.system_id = s.id and u.is_direct
+      join health_snapshots h on h.component_id = u.component_id
+      where lower(s.business_criticality) in ('critical', 'high')
+        and (h.vulnerability_critical > 0 or h.eol_status = 'unsupported' or h.is_deprecated)
+    `)
+    return { ...row! }
   }
 
-  /**
-   * Unsupported (past-EOL) components, read from the already-computed
-   * HealthSnapshot.eolStatus field — no live EOL-source lookups, unlike
-   * EOLRollupService, so this is safe to call on every dashboard load.
-   */
   private async getEolExposure(): Promise<HealthDashboardSummary['eolExposure']> {
-    const { records } = await this.executeQuery(await loadQuery('health-refresh/get-eol-exposure.cypher'))
-    const record = records[0]
-    const rawTopItems = (record?.get('topItems') || []) as Array<{ name: string; version: string | null; systemCount: unknown }>
-
-    return {
-      total: intValue(record?.get('total')),
-      topItems: rawTopItems.map(item => ({
-        name: item.name,
-        version: item.version,
-        systemCount: intValue(item.systemCount)
-      }))
-    }
+    type Item = HealthDashboardSummary['eolExposure']['topItems'][number]
+    const rows = await this.db.execute<Item & { total: number }>(sql`
+      with unsupported as (
+        select c.id, coalesce(t.name, c.name) as name, c.version, u.system_id
+        from health_snapshots h
+        join components c on c.id = h.component_id
+        join system_components u on u.component_id = c.id and u.is_direct
+        left join technologies t on t.id = c.technology_id
+        where h.eol_status = 'unsupported'
+      )
+      select name, version, count(distinct system_id)::int as "systemCount",
+        (select count(distinct id)::int from unsupported) as total
+      from unsupported
+      group by name, version
+      order by "systemCount" desc, name, version
+      limit 5
+    `)
+    return { total: rows[0]?.total ?? 0, topItems: rows.map(({ total: _total, ...item }) => item) }
   }
+}
+
+/** Check the names and turn timestamps into dates. Drizzle would silently skip a name it doesn't know. */
+function snapshotValues(values: Record<string, unknown>): Partial<typeof healthSnapshots.$inferInsert> {
+  const columns = getTableColumns(healthSnapshots)
+  return Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined).map(([name, value]) => {
+    if (!(name in columns) || name === 'componentId') throw new Error(`Unknown health snapshot value '${name}'`)
+    return [name, name.endsWith('RefreshedAt') && typeof value === 'string' ? new Date(value) : value]
+  }))
+}
+
+function toSummary(job: JobRow): HealthRefreshJobSummary {
+  const { correlationId: _correlationId, ...summary } = job
+  return {
+    ...summary,
+    createdAt: job.createdAt.toISOString(),
+    startedAt: toIso(job.startedAt),
+    finishedAt: toIso(job.finishedAt)
+  }
+}
+
+function toItem({ jobId: _jobId, ...item }: ItemRow): HealthRefreshJobItem {
+  return { ...item, startedAt: toIso(item.startedAt), finishedAt: toIso(item.finishedAt) }
 }

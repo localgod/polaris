@@ -11,11 +11,6 @@ const copies = [
     source: join(process.cwd(), 'server/schemas'),
     target: join(process.cwd(), '.output/server/schemas'),
     label: 'SBOM schema files'
-  },
-  {
-    source: join(process.cwd(), 'server/database/queries'),
-    target: join(process.cwd(), '.output/server/database/queries'),
-    label: 'Cypher query files'
   }
 ]
 

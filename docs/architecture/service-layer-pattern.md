@@ -77,55 +77,23 @@ export class TeamService {
 
 ### 3. **Repositories** (`server/repositories/`)
 
-- Database queries (Cypher)
-- Data mapping (Neo4j records → domain objects)
+- Database queries (Drizzle)
+- Data mapping (rows → domain objects)
 - No business logic
-- All queries stored in external `.cypher` files
 
 **Example:**
 ```typescript
 export class TeamRepository extends BaseRepository {
-  async findAll(): Promise<Team[]> {
-    const query = await loadQuery('teams/find-all.cypher')
-    const { records } = await this.executeQuery(query)
-    
-    return records.map(record => this.mapToTeam(record))
-  }
-  
-  private mapToTeam(record: Neo4jRecord): Team {
-    return {
-      name: record.get('name'),
-      email: record.get('email'),
-      systemCount: record.get('systemCount').toNumber()
-    }
+  async exists(name: string): Promise<boolean> {
+    return await this.db.$count(teams, eq(teams.name, name)) > 0
   }
 }
 ```
 
-## Query Storage
+## Tables
 
-All Cypher queries are stored in external files under `server/database/queries/`:
-
-```
-server/database/queries/
-├── teams/
-│   ├── find-all.cypher
-│   ├── find-by-name.cypher
-│   ├── check-exists.cypher
-│   └── delete.cypher
-├── systems/
-│   ├── find-all.cypher
-│   └── create.cypher
-└── users/
-    ├── find-all.cypher
-    └── get-auth-data.cypher
-```
-
-**Benefits:**
-- Easier to read and maintain complex queries
-- Syntax highlighting in editors
-- Can be tested independently
-- Reusable across multiple methods
+Tables are defined in `server/database/schema/`, one file per domain. Drizzle generates the
+migrations and the row types from them, so a query that doesn't fit the schema fails to compile.
 
 ## When to Use Each Layer
 
@@ -138,7 +106,7 @@ server/database/queries/
 
 ### Skip Service Layer When
 
-- No Simple health checks (direct driver access is fine)
+- No Simple health checks (using `useDb()` directly is fine)
 - No Static configuration endpoints
 - No Truly trivial pass-through operations
 
@@ -156,18 +124,11 @@ server/database/queries/
 - Methods match repository methods but may add business logic
 - Return consistent format: `{ data: T[], count: number }`
 
-### Query Files
-
-- Named after the operation: `find-all.cypher`, `find-by-name.cypher`
-- Organized by entity: `teams/`, `systems/`, `users/`
-- Use kebab-case for multi-word operations: `find-by-repository-url.cypher`
-
 ## Architecture Statistics
 
 - **Endpoints**: 25 migrated to 3-layer pattern
 - **Services**: 9 service classes
 - **Repositories**: 10 repository classes
-- **Query Files**: 34 external Cypher files
 - **Code Reduction**: -692 net lines (36% reduction)
 
 ## Benefits Achieved
@@ -184,7 +145,7 @@ server/database/queries/
 When migrating a new endpoint:
 
 - [ ] Create repository class extending `BaseRepository`
-- [ ] Extract Cypher queries to `.cypher` files
+- [ ] Write the queries in a repository
 - [ ] Create service class with business logic
 - [ ] Update endpoint to use service
 - [ ] Add proper error handling
@@ -272,36 +233,23 @@ expect(result.data).toEqual(mockComponents)
 **Use test database** with proper isolation:
 
 ```typescript
-import neo4j from 'neo4j-driver'
-import { cleanupTestData } from '../../fixtures/db-cleanup'
-
-const TEST_PREFIX = 'test_component_repo_'
-let driver: Driver
-
-beforeEach(async () => {
-  componentRepo = new ComponentRepository(driver)
-  await cleanupTestData(driver, { prefix: TEST_PREFIX })
+let ctx: PgTestContext
+beforeAll(async () => { ctx = await getPgTestContext() })
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-// Create test data
-await session.run(`
-  CREATE (c:Component {
-    name: $name,
-    version: $version
-  })
-`, { name: `${TEST_PREFIX}react`, version: '18.2.0' })
-
-// Test repository
-const result = await componentRepo.findAll()
-const testComponent = result.find(c => c.name === `${TEST_PREFIX}react`)
-
-expect(testComponent).toBeDefined()
-expect(testComponent.version).toBe('18.2.0')
+it('finds an existing team', async () => {
+  await ctx.db.insert(teams).values({ name: 'Web' })
+  expect(await new TeamRepository(ctx.db).exists('Web')).toBe(true)
+})
 ```
 
 **What to test:**
 - Yes Database queries execute correctly
-- Yes Data mapping from Neo4j records
+- Yes Data mapping from rows
 - Yes Query results match expectations
 - Yes Edge cases (empty results, null values)
 - No Business logic (tested in service layer)

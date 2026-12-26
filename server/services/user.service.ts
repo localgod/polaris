@@ -86,7 +86,7 @@ export class UserService {
    * Business rules:
    * - All existing memberships are removed first
    * - User must exist in the database
-   * - Teams must exist in the database (enforced by Cypher MATCH)
+   * - Teams must exist in the database (unknown names are ignored)
    * - Management permissions are optional
    * 
    * @param params - Assignment parameters

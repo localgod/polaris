@@ -1,357 +1,270 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { eq } from 'drizzle-orm'
+import { apiTokens, auditLogs, teamManagers, teamMembers, teams, users } from '../../../server/database/schema'
 import { UserRepository } from '../../../server/repositories/user.repository'
-import { getTestContext, cleanupTestData, seed, type TestContext } from '../../fixtures/neo4j-test-helper'
-import type { Session } from 'neo4j-driver'
+import { getPgTestContext, truncateAll, type PgTestContext } from '../../fixtures/pg-test-helper'
 
-const PREFIX = 'test_user_repo_'
-let ctx: TestContext
+let ctx: PgTestContext
 let repo: UserRepository
-let session: Session
 
-beforeAll(async () => { ctx = await getTestContext() })
-afterAll(async () => { if (ctx.neo4jAvailable) await cleanupTestData(ctx.driver, { prefix: PREFIX }) })
-
-beforeEach(async () => {
-  if (!ctx.neo4jAvailable) return
-  await cleanupTestData(ctx.driver, { prefix: PREFIX })
-  repo = new UserRepository(ctx.driver)
-  session = ctx.driver.session()
+beforeAll(async () => {
+  ctx = await getPgTestContext()
+  repo = new UserRepository(ctx.db)
+})
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-afterEach(async () => { if (session) await session.close() })
+const DAY = 24 * 60 * 60 * 1000
+
+const addUser = (id: string, values: Partial<typeof users.$inferInsert> = {}) =>
+  ctx.db.insert(users).values({ id, email: `${id}@example.com`, name: id, provider: 'github', ...values })
+
+async function addTeams(...names: string[]) {
+  const rows = await ctx.db.insert(teams).values(names.map(name => ({ name }))).returning()
+  return Object.fromEntries(rows.map(row => [row.name, row.id]))
+}
+
+const signIn = (overrides: Partial<Parameters<UserRepository['createOrUpdateUser']>[0]> = {}) =>
+  repo.createOrUpdateUser({
+    id: 'u1', email: 'u1@example.com', name: 'User One', provider: 'github',
+    avatarUrl: null, isSuperuser: false, role: 'user', ...overrides
+  })
+
+const invite = (overrides: Partial<Parameters<UserRepository['createPendingUser']>[0]> = {}) =>
+  repo.createPendingUser({
+    id: 'invite-1', email: 'new@example.com', name: null, avatarUrl: null, githubUsername: 'octocat',
+    inviteToken: 'secret', expiryDays: 7, createdBy: 'admin', ...overrides
+  })
 
 describe('UserRepository', () => {
   describe('[pin] createOrUpdateUser()', () => {
-    it('should create a new user', async () => {
-      if (!ctx.neo4jAvailable) return
-      await repo.createOrUpdateUser({
-        id: `${PREFIX}new-user`, email: `${PREFIX}new@test.com`,
-        name: 'New User', provider: 'github', isSuperuser: false,
-        role: 'user', avatarUrl: null
-      })
+    it('creates a user, then refreshes the profile on the next sign-in', async () => {
+      await signIn()
+      const created = await repo.findById('u1')
+      await signIn({ email: 'changed@example.com', name: 'Changed' })
+      const updated = await repo.findById('u1')
 
-      const result = await session.run(
-        `MATCH (u:User {id: $id}) RETURN u.email as email, u.role as role`,
-        { id: `${PREFIX}new-user` }
-      )
-
-      expect(result.records.length).toBe(1)
-      expect(result.records[0].get('email')).toBe(`${PREFIX}new@test.com`)
+      expect(created).toMatchObject({ role: 'user', orgAdmin: false, teams: [], canManage: [] })
+      expect(updated).toMatchObject({ email: 'changed@example.com', name: 'Changed', createdAt: created!.createdAt })
+      expect(updated!.lastLogin).not.toBeNull()
     })
 
-    it('should update existing user on re-login', async () => {
-      if (!ctx.neo4jAvailable) return
-      await repo.createOrUpdateUser({
-        id: `${PREFIX}update-user`, email: `${PREFIX}old@test.com`,
-        name: 'Old Name', provider: 'github', isSuperuser: false,
-        role: 'user', avatarUrl: null
-      })
-      await repo.createOrUpdateUser({
-        id: `${PREFIX}update-user`, email: `${PREFIX}new@test.com`,
-        name: 'New Name', provider: 'github', isSuperuser: false,
-        role: 'user', avatarUrl: null
-      })
+    it('grants superuser, and keeps it when a later sign-in is not a configured superuser', async () => {
+      await signIn()
+      await signIn({ isSuperuser: true })
+      expect((await repo.findById('u1'))!.role).toBe('superuser')
 
-      const result = await session.run(
-        `MATCH (u:User {id: $id}) RETURN u.email as email, u.name as name`,
-        { id: `${PREFIX}update-user` }
-      )
+      await signIn({ isSuperuser: false })
+      expect((await repo.findById('u1'))!.role).toBe('superuser')
+    })
+  })
 
-      expect(result.records[0].get('email')).toBe(`${PREFIX}new@test.com`)
-      expect(result.records[0].get('name')).toBe('New Name')
+  describe('[pin] findById() and getAuthData()', () => {
+    it('returns teams and management rights independently', async () => {
+      await addUser('u1')
+      const team = await addTeams('A', 'B')
+      await ctx.db.insert(teamMembers).values([{ userId: 'u1', teamId: team.A! }, { userId: 'u1', teamId: team.B! }])
+      await ctx.db.insert(teamManagers).values({ userId: 'u1', teamId: team.A! })
+
+      const user = await repo.findById('u1')
+
+      expect(user!.teams).toEqual([{ name: 'A', email: null }, { name: 'B', email: null }])
+      expect(user!.canManage).toEqual(['A'])
+      expect(await repo.getAuthData('u1')).toEqual({
+        role: 'user', email: 'u1@example.com', orgAdmin: false, teams: user!.teams
+      })
     })
 
-    it('should set superuser role when isSuperuser is true', async () => {
-      if (!ctx.neo4jAvailable) return
-      await repo.createOrUpdateUser({
-        id: `${PREFIX}super`, email: `${PREFIX}super@test.com`,
-        name: 'Super User', provider: 'github', isSuperuser: true,
-        role: 'user', avatarUrl: null
-      })
+    it('returns null for an unknown user', async () => {
+      expect(await repo.findById('nobody')).toBeNull()
+      expect(await repo.getAuthData('nobody')).toBeNull()
+    })
+  })
 
-      const result = await session.run(
-        `MATCH (u:User {id: $id}) RETURN u.role as role`,
-        { id: `${PREFIX}super` }
-      )
+  describe('[pin] findAll() and findAllSummary()', () => {
+    beforeEach(async () => {
+      if (!ctx.available) return
+      await addUser('old', { createdAt: new Date('2026-01-01'), name: 'Zoe 100%' })
+      await addUser('new', { createdAt: new Date('2026-01-02'), name: 'Adam' })
+      const team = await addTeams('A')
+      await ctx.db.insert(teamMembers).values({ userId: 'old', teamId: team.A! })
+    })
 
-      expect(result.records[0].get('role')).toBe('superuser')
+    it('lists the newest users first by default', async () => {
+      expect((await repo.findAll()).map(u => u.id)).toEqual(['new', 'old'])
+      expect((await repo.findAllSummary()).map(u => u.id)).toEqual(['new', 'old'])
+    })
+
+    it('sorts by allowed fields only', async () => {
+      const ids = async (sortBy: string, sortOrder: 'asc' | 'desc') =>
+        (await repo.findAllSummary({ sortBy, sortOrder })).map(u => u.id)
+
+      expect(await ids('teamCount', 'desc')).toEqual(['old', 'new'])
+      expect(await ids('name', 'asc')).toEqual(['new', 'old'])
+      expect(await ids('constructor', 'asc')).toEqual(['new', 'old'])
+    })
+
+    it('searches name and email without case, treating % literally', async () => {
+      const ids = async (search: string) => (await repo.findAllSummary(undefined, search)).map(u => u.id)
+
+      expect(await ids('ADAM')).toEqual(['new'])
+      expect(await ids('OLD@example')).toEqual(['old'])
+      expect(await ids('%')).toEqual(['old'])
     })
   })
 
   describe('[pin] canManageTeam()', () => {
-    it('should return true when user has CAN_MANAGE relationship with the team', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (u:User { id: $id, email: $email, name: 'Manager', role: 'user', provider: 'github' })
-        CREATE (t:Team { name: $team })
-        CREATE (u)-[:CAN_MANAGE]->(t)
-      `, { id: `${PREFIX}manager`, email: `${PREFIX}manager@test.com`, team: `${PREFIX}ManagedTeam` })
+    it('requires a management right, not just membership', async () => {
+      await addUser('u1')
+      const team = await addTeams('Managed', 'Joined')
+      await ctx.db.insert(teamManagers).values({ userId: 'u1', teamId: team.Managed! })
+      await ctx.db.insert(teamMembers).values({ userId: 'u1', teamId: team.Joined! })
 
-      const result = await repo.canManageTeam(`${PREFIX}manager`, `${PREFIX}ManagedTeam`)
-      expect(result).toBe(true)
-    })
-
-    it('should return false when user has no CAN_MANAGE relationship with the team', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (u:User { id: $id, email: $email, name: 'Non Manager', role: 'user', provider: 'github' })
-        CREATE (t:Team { name: $team })
-      `, { id: `${PREFIX}non-manager`, email: `${PREFIX}nonmanager@test.com`, team: `${PREFIX}OtherTeam` })
-
-      const result = await repo.canManageTeam(`${PREFIX}non-manager`, `${PREFIX}OtherTeam`)
-      expect(result).toBe(false)
-    })
-  })
-
-  describe('[pin] getAuthData()', () => {
-    it('should return auth data with role and teams', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (u:User { id: $id, email: $email, name: 'Auth User', role: 'user', provider: 'github' })
-        CREATE (t:Team { name: $team })
-        CREATE (u)-[:MEMBER_OF]->(t)
-      `, { id: `${PREFIX}auth-user`, email: `${PREFIX}auth@test.com`, team: `${PREFIX}DevTeam` })
-
-      const auth = await repo.getAuthData(`${PREFIX}auth-user`)
-
-      expect(auth).not.toBeNull()
-      expect(auth!.role).toBe('user')
-      expect(auth!.email).toBe(`${PREFIX}auth@test.com`)
-      expect(auth!.teams.length).toBeGreaterThanOrEqual(1)
-    })
-
-    it('should return null for non-existent user', async () => {
-      if (!ctx.neo4jAvailable) return
-      const auth = await repo.getAuthData(`${PREFIX}nonexistent`)
-
-      expect(auth).toBeNull()
-    })
-  })
-
-  describe('[pin] findById()', () => {
-    it('should return user with teams and canManage arrays', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (u:User { id: $id, email: $email, name: 'Find User', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (t1:Team { name: $t1 })
-        CREATE (t2:Team { name: $t2 })
-        CREATE (u)-[:MEMBER_OF]->(t1)
-        CREATE (u)-[:MEMBER_OF]->(t2)
-        CREATE (u)-[:CAN_MANAGE]->(t1)
-      `, {
-        id: `${PREFIX}find-user`, email: `${PREFIX}find@test.com`,
-        t1: `${PREFIX}TeamA`, t2: `${PREFIX}TeamB`
-      })
-
-      const user = await repo.findById(`${PREFIX}find-user`)
-
-      expect(user).not.toBeNull()
-      expect(user!.name).toBe('Find User')
-      expect(user!.email).toBe(`${PREFIX}find@test.com`)
-      expect(user!.teams.map(t => t.name).sort()).toEqual([`${PREFIX}TeamA`, `${PREFIX}TeamB`])
-      expect(user!.canManage).toContain(`${PREFIX}TeamA`)
-    })
-
-    it('should return null for non-existent user', async () => {
-      if (!ctx.neo4jAvailable) return
-      const user = await repo.findById(`${PREFIX}nonexistent`)
-
-      expect(user).toBeNull()
-    })
-  })
-
-  describe('[pin] findAll()', () => {
-    it('should return users ordered by createdAt descending', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:User { id: $id1, email: $e1, name: 'First', role: 'user', provider: 'github', createdAt: datetime() - duration('PT2H') })
-        CREATE (:User { id: $id2, email: $e2, name: 'Second', role: 'user', provider: 'github', createdAt: datetime() })
-      `, {
-        id1: `${PREFIX}all-1`, e1: `${PREFIX}all1@test.com`,
-        id2: `${PREFIX}all-2`, e2: `${PREFIX}all2@test.com`
-      })
-
-      const users = await repo.findAll()
-      const testUsers = users.filter(u => u.id.startsWith(PREFIX))
-
-      expect(testUsers.length).toBeGreaterThanOrEqual(2)
-      // Second user (newer) should appear before First user (older)
-      const idx1 = testUsers.findIndex(u => u.id === `${PREFIX}all-1`)
-      const idx2 = testUsers.findIndex(u => u.id === `${PREFIX}all-2`)
-      expect(idx2).toBeLessThan(idx1)
-    })
-
-    it('should include teams for each user', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (u:User { id: $id, email: $email, name: 'Team User', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (t:Team { name: $team })
-        CREATE (u)-[:MEMBER_OF]->(t)
-      `, { id: `${PREFIX}all-team`, email: `${PREFIX}allteam@test.com`, team: `${PREFIX}AllTeam` })
-
-      const users = await repo.findAll()
-      const user = users.find(u => u.id === `${PREFIX}all-team`)
-
-      expect(user).toBeDefined()
-      expect(user!.teams.map(t => t.name)).toContain(`${PREFIX}AllTeam`)
+      expect(await repo.canManageTeam('u1', 'Managed')).toBe(true)
+      expect(await repo.canManageTeam('u1', 'Joined')).toBe(false)
     })
   })
 
   describe('[contract] assignTeams()', () => {
-    it('should assign user to teams and return updated user', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:User { id: $id, email: $email, name: 'Assign User', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (:Team { name: $t1 })
-        CREATE (:Team { name: $t2 })
-      `, {
-        id: `${PREFIX}assign-user`, email: `${PREFIX}assign@test.com`,
-        t1: `${PREFIX}AssignA`, t2: `${PREFIX}AssignB`
-      })
+    it('replaces memberships and audits each change against the user and the team', async () => {
+      await addUser('u1')
+      const team = await addTeams('Old', 'Kept', 'New')
+      await ctx.db.insert(teamMembers).values([{ userId: 'u1', teamId: team.Old! }, { userId: 'u1', teamId: team.Kept! }])
 
-      const user = await repo.assignTeams({
-        userId: `${PREFIX}assign-user`,
-        teams: [`${PREFIX}AssignA`, `${PREFIX}AssignB`]
-      })
+      const user = await repo.assignTeams({ userId: 'u1', teams: ['Kept', 'New'], performedBy: 'admin' })
 
-      expect(user.teams.map(t => t.name).sort()).toEqual([`${PREFIX}AssignA`, `${PREFIX}AssignB`])
+      expect(user.teams.map(t => t.name)).toEqual(['Kept', 'New'])
+      const entries = await ctx.db.select().from(auditLogs).orderBy(auditLogs.operation)
+      expect(entries).toHaveLength(2)
+      expect(entries[0]).toMatchObject({
+        operation: 'ADD_TEAM_MEMBER', entityType: 'User', entityId: 'u1',
+        relatedTeamId: team.New, newStatus: 'New', userId: 'admin'
+      })
+      expect(entries[1]).toMatchObject({
+        operation: 'REMOVE_TEAM_MEMBER', entityId: 'u1', relatedTeamId: team.Old, newStatus: 'Old', userId: 'admin'
+      })
     })
 
-    it('should replace existing memberships', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (u:User { id: $id, email: $email, name: 'Replace User', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (t1:Team { name: $t1 })
-        CREATE (t2:Team { name: $t2 })
-        CREATE (u)-[:MEMBER_OF]->(t1)
-      `, {
-        id: `${PREFIX}replace-user`, email: `${PREFIX}replace@test.com`,
-        t1: `${PREFIX}OldTeam`, t2: `${PREFIX}NewTeam`
-      })
+    it('writes no audit entries when memberships are unchanged', async () => {
+      await addUser('u1')
+      const team = await addTeams('Same')
+      await ctx.db.insert(teamMembers).values({ userId: 'u1', teamId: team.Same! })
 
-      const user = await repo.assignTeams({
-        userId: `${PREFIX}replace-user`,
-        teams: [`${PREFIX}NewTeam`]
-      })
+      await repo.assignTeams({ userId: 'u1', teams: ['Same'], performedBy: 'admin' })
 
-      const teamNames = user.teams.map(t => t.name)
-      expect(teamNames).toContain(`${PREFIX}NewTeam`)
-      expect(teamNames).not.toContain(`${PREFIX}OldTeam`)
+      expect(await ctx.db.$count(auditLogs)).toBe(0)
     })
 
-    it('should create ADD_TEAM_MEMBER audit entries for added teams', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (p:User { id: $performer, email: $pEmail, name: 'Admin', role: 'superuser', provider: 'github', createdAt: datetime() })
-        CREATE (u:User { id: $id, email: $email, name: 'Audit Add User', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (:Team { name: $t1 })
-      `, {
-        performer: `${PREFIX}admin`, pEmail: `${PREFIX}admin@test.com`,
-        id: `${PREFIX}audit-add`, email: `${PREFIX}auditadd@test.com`,
-        t1: `${PREFIX}AuditTeamA`
-      })
+    it('removes every membership when given no teams', async () => {
+      await addUser('u1')
+      const team = await addTeams('Old')
+      await ctx.db.insert(teamMembers).values({ userId: 'u1', teamId: team.Old! })
 
-      await repo.assignTeams({
-        userId: `${PREFIX}audit-add`,
-        teams: [`${PREFIX}AuditTeamA`],
-        performedBy: `${PREFIX}admin`
-      })
+      expect((await repo.assignTeams({ userId: 'u1', teams: [] })).teams).toEqual([])
+    })
+  })
 
-      const result = await session.run(`
-        MATCH (a:AuditLog {entityId: $userId, operation: 'ADD_TEAM_MEMBER'})
-        RETURN a.newStatus AS team, a.reason AS reason
-      `, { userId: `${PREFIX}audit-add` })
+  describe('[pin] assignTeams() details', () => {
+    it('adds management rights without removing existing ones', async () => {
+      await addUser('u1')
+      const team = await addTeams('A', 'B')
+      await ctx.db.insert(teamManagers).values({ userId: 'u1', teamId: team.A! })
 
-      expect(result.records.length).toBe(1)
-      expect(result.records[0].get('team')).toBe(`${PREFIX}AuditTeamA`)
-      expect(result.records[0].get('reason')).toContain(`${PREFIX}AuditTeamA`)
+      const user = await repo.assignTeams({ userId: 'u1', teams: [], canManage: ['A', 'B'] })
+
+      expect(user.canManage).toEqual(['A', 'B'])
     })
 
-    it('should create REMOVE_TEAM_MEMBER audit entries for removed teams', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (p:User { id: $performer, email: $pEmail, name: 'Admin', role: 'superuser', provider: 'github', createdAt: datetime() })
-        CREATE (u:User { id: $id, email: $email, name: 'Audit Rm User', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (t:Team { name: $t1 })
-        CREATE (u)-[:MEMBER_OF]->(t)
-      `, {
-        performer: `${PREFIX}admin-rm`, pEmail: `${PREFIX}adminrm@test.com`,
-        id: `${PREFIX}audit-rm`, email: `${PREFIX}auditrm@test.com`,
-        t1: `${PREFIX}AuditTeamRm`
-      })
+    it('ignores unknown teams and does not audit them', async () => {
+      await addUser('u1')
 
-      await repo.assignTeams({
-        userId: `${PREFIX}audit-rm`,
-        teams: [],
-        performedBy: `${PREFIX}admin-rm`
-      })
-
-      const result = await session.run(`
-        MATCH (a:AuditLog {entityId: $userId, operation: 'REMOVE_TEAM_MEMBER'})
-        RETURN a.newStatus AS team, a.reason AS reason
-      `, { userId: `${PREFIX}audit-rm` })
-
-      expect(result.records.length).toBe(1)
-      expect(result.records[0].get('team')).toBe(`${PREFIX}AuditTeamRm`)
-      expect(result.records[0].get('reason')).toContain(`${PREFIX}AuditTeamRm`)
+      expect((await repo.assignTeams({ userId: 'u1', teams: ['Ghost'] })).teams).toEqual([])
+      expect(await ctx.db.$count(auditLogs)).toBe(0)
     })
 
-    it('should not create audit entries when memberships are unchanged', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (u:User { id: $id, email: $email, name: 'No Change User', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (t:Team { name: $t1 })
-        CREATE (u)-[:MEMBER_OF]->(t)
-      `, {
-        id: `${PREFIX}no-change`, email: `${PREFIX}nochange@test.com`,
-        t1: `${PREFIX}SameTeam`
+    it('fails for an unknown user', async () => {
+      await expect(repo.assignTeams({ userId: 'nobody', teams: [] })).rejects.toThrow()
+    })
+  })
+
+  describe('[pin] invites', () => {
+    it('can be found by token or username until claimed, then becomes an active user', async () => {
+      const pending = await invite()
+      const team = await addTeams('A')
+      await ctx.db.insert(teamMembers).values({ userId: 'invite-1', teamId: team.A! })
+
+      const daysLeft = (Date.parse(pending.inviteExpiresAt!) - Date.now()) / DAY
+      expect(daysLeft).toBeGreaterThan(6.9)
+      expect(daysLeft).toBeLessThan(7.1)
+      expect((await repo.findByInviteToken('secret'))!.id).toBe('invite-1')
+      expect((await repo.findPendingByUsername('octocat'))!.id).toBe('invite-1')
+
+      await repo.claimInvite({
+        pendingId: 'invite-1', realId: '42', email: 'real@example.com', name: 'Octo', avatarUrl: null, isSuperuser: false
       })
 
-      await repo.assignTeams({
-        userId: `${PREFIX}no-change`,
-        teams: [`${PREFIX}SameTeam`],
-        performedBy: `${PREFIX}no-change`
-      })
-
-      const result = await session.run(`
-        MATCH (a:AuditLog {entityId: $userId})
-        WHERE a.operation IN ['ADD_TEAM_MEMBER', 'REMOVE_TEAM_MEMBER']
-        RETURN count(a) AS count
-      `, { userId: `${PREFIX}no-change` })
-
-      expect(result.records[0].get('count').toNumber()).toBe(0)
+      expect(await repo.findByInviteToken('secret')).toBeNull()
+      expect(await repo.findPendingByUsername('octocat')).toBeNull()
+      expect(await repo.findById('invite-1')).toBeNull()
+      expect(await repo.findById('42')).toMatchObject({ email: 'real@example.com', teams: [{ name: 'A', email: null }] })
+      const operations = await ctx.db.select({ operation: auditLogs.operation }).from(auditLogs).orderBy(auditLogs.timestamp)
+      expect(operations.map(row => row.operation)).toEqual(['CREATE_INVITE', 'CLAIM_INVITE'])
     })
 
-    it('should link audit entries to both User and Team via AUDITS', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (p:User { id: $performer, email: $pEmail, name: 'Admin Link', role: 'superuser', provider: 'github', createdAt: datetime() })
-        CREATE (u:User { id: $id, email: $email, name: 'Link User', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (:Team { name: $t1 })
-      `, {
-        performer: `${PREFIX}admin-link`, pEmail: `${PREFIX}adminlink@test.com`,
-        id: `${PREFIX}link-user`, email: `${PREFIX}link@test.com`,
-        t1: `${PREFIX}LinkTeam`
-      })
+    it('does not match an expired invite by username, but does match one without expiry', async () => {
+      await invite({ expiryDays: null })
+      expect(await repo.findPendingByUsername('octocat')).not.toBeNull()
 
-      await repo.assignTeams({
-        userId: `${PREFIX}link-user`,
-        teams: [`${PREFIX}LinkTeam`],
-        performedBy: `${PREFIX}admin-link`
-      })
+      await ctx.db.update(users).set({ inviteExpiresAt: new Date(Date.now() - DAY) })
+      expect(await repo.findPendingByUsername('octocat')).toBeNull()
+    })
+  })
 
-      const result = await session.run(`
-        MATCH (a:AuditLog {entityId: $userId, operation: 'ADD_TEAM_MEMBER'})-[:AUDITS]->(u:User {id: $userId})
-        MATCH (a)-[:AUDITS]->(t:Team {name: $team})
-        MATCH (a)-[:PERFORMED_BY]->(p:User {id: $performer})
-        RETURN a.id AS id
-      `, {
-        userId: `${PREFIX}link-user`,
-        team: `${PREFIX}LinkTeam`,
-        performer: `${PREFIX}admin-link`
-      })
+  describe('[pin] updateRole() and updateOrgAdmin()', () => {
+    it('updates the user and audits the previous and new value', async () => {
+      await addUser('u1')
 
-      expect(result.records.length).toBe(1)
+      expect((await repo.updateRole({ userId: 'u1', role: 'superuser', performedBy: 'admin' }))!.role).toBe('superuser')
+      expect((await repo.updateOrgAdmin({ userId: 'u1', orgAdmin: true, performedBy: 'admin' }))!.orgAdmin).toBe(true)
+
+      const entries = await ctx.db.select().from(auditLogs).orderBy(auditLogs.timestamp)
+      expect(entries).toMatchObject([
+        { operation: 'CHANGE_ROLE', previousStatus: 'user', newStatus: 'superuser' },
+        { operation: 'CHANGE_ORG_ADMIN', previousStatus: 'false', newStatus: 'true' }
+      ])
+    })
+
+    it('returns null for an unknown user', async () => {
+      expect(await repo.updateRole({ userId: 'nobody', role: 'user', performedBy: 'admin' })).toBeNull()
+      expect(await repo.updateOrgAdmin({ userId: 'nobody', orgAdmin: true, performedBy: 'admin' })).toBeNull()
+    })
+  })
+
+  describe('[pin] deleteUser()', () => {
+    it('deletes the user with their tokens and reports whether anything was deleted', async () => {
+      await addUser('u1')
+      await ctx.db.insert(apiTokens).values({ id: 't1', userId: 'u1', tokenHash: 'h' })
+
+      expect(await repo.deleteUser('u1')).toBe(true)
+      expect(await ctx.db.$count(apiTokens)).toBe(0)
+      expect(await repo.deleteUser('u1')).toBe(false)
+    })
+  })
+
+  describe('[contract] audit writes are best-effort (ADR-0009)', () => {
+    it('keeps the change when its audit entry cannot be written', async () => {
+      await addUser('u1')
+
+      // Postgres rejects NUL characters in text, so only the audit insert fails.
+      const user = await repo.updateRole({ userId: 'u1', role: 'superuser', performedBy: 'bad\u0000id' })
+
+      expect(user!.role).toBe('superuser')
+      const [stored] = await ctx.db.select().from(users).where(eq(users.id, 'u1'))
+      expect(stored!.role).toBe('superuser')
+      expect(await ctx.db.$count(auditLogs)).toBe(0)
     })
   })
 })

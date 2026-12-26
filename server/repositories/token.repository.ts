@@ -1,5 +1,6 @@
-import { BaseRepository } from './base.repository'
-import type { Record as Neo4jRecord } from 'neo4j-driver'
+import { and, desc, eq } from 'drizzle-orm'
+import { apiTokens, teamMembers, teams, users } from '../database/schema'
+import { BaseRepository, toIso } from './base.repository'
 
 /**
  * How the token is used, so audit entries can distinguish a human API call
@@ -39,118 +40,75 @@ export interface TokenWithUser {
   }
 }
 
-/**
- * Repository for API token-related data access
- */
+
+type TokenRow = typeof apiTokens.$inferSelect
+
 export class TokenRepository extends BaseRepository {
-  /**
-   * Create a new API token
-   * 
-   * @param params - Token creation parameters
-   * @returns Created token
-   */
   async create(params: CreateTokenParams): Promise<ApiToken> {
-    const query = await loadQuery('tokens/create.cypher')
+    return await this.db.transaction(async (tx) => {
+      const [owner] = await tx.select({ id: users.id }).from(users).where(eq(users.id, params.createdBy)).for('key share')
+      if (!owner) throw new Error('Failed to create token - user not found')
 
-    const { records } = await this.executeQuery(query, { ...params, type: params.type ?? 'user' })
-
-    if (records.length === 0) {
-      throw new Error('Failed to create token - user not found')
-    }
-    
-    return this.mapToToken(records[0]!)
-  }
-
-  /**
-   * Find token by hash with associated user
-   * 
-   * @param tokenHash - SHA-256 hash of the token
-   * @returns Token with user or null if not found
-   */
-  async findByHash(tokenHash: string): Promise<TokenWithUser | null> {
-    const query = await loadQuery('tokens/find-by-hash.cypher')
-
-    const { records } = await this.executeQuery(query, { tokenHash })
-    
-    if (records.length === 0) {
-      return null
-    }
-    
-    const record = records[0]!
-    return {
-      token: this.mapToToken(record),
-      user: record.get('user')
-    }
-  }
-
-  /**
-   * Revoke a token by ID, verifying it belongs to the given user.
-   *
-   * Returns false (404) if the token does not exist or does not belong to userId,
-   * preventing cross-user revocation by superusers.
-   *
-   * @param tokenId - Token ID
-   * @param userId  - User who must own the token
-   * @returns true if token was revoked, false if not found or not owned by userId
-   */
-  async revoke(tokenId: string, userId: string): Promise<boolean> {
-    const query = await loadQuery('tokens/revoke.cypher')
-
-    const { records } = await this.executeQuery(query, { tokenId, userId })
-    return records.length > 0
-  }
-
-  /**
-   * Count active (non-revoked) tokens for a user.
-   *
-   * @param userId - User ID
-   * @returns Number of active tokens
-   */
-  async countActive(userId: string): Promise<number> {
-    const query = await loadQuery('tokens/count-active.cypher')
-    const { records } = await this.executeQuery(query, { userId })
-    return (records[0]?.get('total') as number) ?? 0
-  }
-
-  /**
-   * List all tokens for a user
-   * 
-   * @param userId - User ID
-   * @returns Array of tokens (without hash)
-   */
-  async listByUser(userId: string): Promise<Omit<ApiToken, 'tokenHash'>[]> {
-    const query = await loadQuery('tokens/list-by-user.cypher')
-
-    const { records } = await this.executeQuery(query, { userId })
-
-    return records.map(record => {
-      const token = record.get('token')
-      return {
-        id: token.id,
-        createdAt: token.createdAt,
-        expiresAt: token.expiresAt,
-        revoked: token.revoked,
-        createdBy: token.createdBy,
-        description: token.description,
-        type: token.type
-      }
+      const [row] = await tx.insert(apiTokens).values({
+        id: params.id,
+        userId: owner.id,
+        tokenHash: params.tokenHash,
+        description: params.description,
+        type: params.type ?? 'user',
+        createdAt: new Date(params.createdAt),
+        expiresAt: params.expiresAt ? new Date(params.expiresAt) : null
+      }).returning()
+      return this.toToken(row!)
     })
   }
 
-  /**
-   * Map Neo4j record to ApiToken
-   */
-  private mapToToken(record: Neo4jRecord): ApiToken {
-    const token = record.get('token')
+  async findByHash(tokenHash: string): Promise<TokenWithUser | null> {
+    const [row] = await this.db.select().from(apiTokens)
+      .innerJoin(users, eq(users.id, apiTokens.userId))
+      .where(and(eq(apiTokens.tokenHash, tokenHash), eq(apiTokens.revoked, false)))
+    if (!row) return null
+
+    const userTeams = await this.db.select({ name: teams.name, email: teams.email }).from(teamMembers)
+      .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+      .where(eq(teamMembers.userId, row.users.id))
+      .orderBy(teams.name)
+
+    const { id, email, role, orgAdmin } = row.users
+    return { token: this.toToken(row.api_tokens), user: { id, email, role, orgAdmin, teams: userTeams } }
+  }
+
+  /** Returns false unless the token exists and belongs to userId. */
+  async revoke(tokenId: string, userId: string): Promise<boolean> {
+    const revoked = await this.db.update(apiTokens).set({ revoked: true })
+      .where(and(eq(apiTokens.id, tokenId), eq(apiTokens.userId, userId)))
+      .returning({ id: apiTokens.id })
+    return revoked.length > 0
+  }
+
+  async countActive(userId: string): Promise<number> {
+    return await this.db.$count(apiTokens, and(eq(apiTokens.userId, userId), eq(apiTokens.revoked, false)))
+  }
+
+  async listByUser(userId: string): Promise<Omit<ApiToken, 'tokenHash'>[]> {
+    const rows = await this.db.select().from(apiTokens)
+      .where(eq(apiTokens.userId, userId))
+      .orderBy(desc(apiTokens.createdAt), apiTokens.id)
+    return rows.map((row) => {
+      const { tokenHash: _hash, ...token } = this.toToken(row)
+      return token
+    })
+  }
+
+  private toToken(row: TokenRow): ApiToken {
     return {
-      id: token.id,
-      tokenHash: token.tokenHash,
-      createdAt: token.createdAt,
-      expiresAt: token.expiresAt,
-      revoked: token.revoked,
-      createdBy: token.createdBy,
-      description: token.description,
-      type: token.type
+      id: row.id,
+      tokenHash: row.tokenHash,
+      createdAt: row.createdAt.toISOString(),
+      expiresAt: toIso(row.expiresAt),
+      revoked: row.revoked,
+      createdBy: row.userId,
+      description: row.description,
+      type: row.type
     }
   }
 }

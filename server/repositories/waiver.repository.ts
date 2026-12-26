@@ -1,5 +1,7 @@
-import { BaseRepository } from './base.repository'
-import { loadQuery } from '../utils/query-loader'
+import { and, eq, isNull, sql } from 'drizzle-orm'
+import { systems, teams, violations, waivers } from '../database/schema'
+import { asUuid, BaseRepository, toIso } from './base.repository'
+import { violationKey } from './violation.repository'
 
 export type ViolationType = 'license' | 'compliance' | 'version-constraint'
 
@@ -37,34 +39,27 @@ export interface WaiverForRevoke {
   teamName: string | null
 }
 
-const CREATE_QUERY_BY_TYPE: Record<ViolationType, string> = {
-  license: 'violations/create-license-waiver.cypher',
-  compliance: 'violations/create-compliance-waiver.cypher',
-  'version-constraint': 'violations/create-version-constraint-waiver.cypher'
+
+/** Names the Neo4j version reports, taken from its node labels. */
+const LABELS: Record<ViolationType, string> = {
+  license: 'LicenseViolation',
+  compliance: 'ComplianceViolation',
+  'version-constraint': 'VersionConstraintViolation'
 }
 
 export class WaiverRepository extends BaseRepository {
-  /**
-   * Resolve the owning team for a System — used to authorize a waiver
-   * request for license/version-constraint violations, which are keyed by
-   * System rather than carrying a team name directly.
-   */
   async findOwningTeamForSystem(systemName: string): Promise<string | null> {
-    const query = await loadQuery('violations/find-owning-team-for-system.cypher')
-    const { records } = await this.executeQuery(query, { systemName })
-    return records[0]?.get('teamName') ?? null
+    const [row] = await this.db.select({ name: teams.name }).from(systems)
+      .innerJoin(teams, eq(teams.id, systems.ownerTeamId))
+      .where(eq(systems.name, systemName))
+    return row?.name ?? null
   }
 
-  /**
-   * Resolve the owning team for a compliance waiver request from the
-   * persisted ComplianceViolation node — returns null if no violation with
-   * this naturalKey has been detected yet, so the caller can 404 rather
-   * than authorizing (and the create query below MATCHing) a phantom one.
-   */
+  /** Null unless the violation has been detected, so nobody can waive one that doesn't exist. */
   async findOwningTeamForCompliance(teamName: string, technologyName: string): Promise<string | null> {
-    const query = await loadQuery('violations/find-compliance-violation-team.cypher')
-    const { records } = await this.executeQuery(query, { teamName, technologyName })
-    return records[0]?.get('teamName') ?? null
+    const [row] = await this.db.select({ teamName: violations.teamName }).from(violations)
+      .where(and(eq(violations.type, 'compliance'), eq(violations.naturalKey, violationKey({ teamName, technologyName }))))
+    return row?.teamName ?? null
   }
 
   async create(
@@ -72,66 +67,72 @@ export class WaiverRepository extends BaseRepository {
     naturalKey: NaturalKey,
     params: { reason: string; expiresAt: string; createdBy: string; realUserId?: string | null }
   ): Promise<Waiver> {
-    const query = await loadQuery(CREATE_QUERY_BY_TYPE[violationType])
-    const { records } = await this.executeQuery(query, {
-      ...naturalKey,
-      reason: params.reason,
-      expiresAt: params.expiresAt,
-      createdBy: params.createdBy
+    const key = violationKey(naturalKey)
+    return await this.db.transaction(async (tx) => {
+      // These may be waived before the scheduled scan has recorded them.
+      if (violationType !== 'compliance') {
+        await tx.insert(violations).values({ ...naturalKey, type: violationType, naturalKey: key }).onConflictDoNothing()
+      }
+      const [violation] = await tx.select({ id: violations.id }).from(violations)
+        .where(and(eq(violations.type, violationType), eq(violations.naturalKey, key))).for('key share')
+      if (!violation) {
+        throw createError({ statusCode: 404, message: 'Could not find the referenced violation to waive' })
+      }
+
+      const [waiver] = await tx.insert(waivers).values({
+        violationId: violation.id,
+        reason: params.reason,
+        createdBy: params.createdBy,
+        expiresAt: new Date(params.expiresAt)
+      }).returning()
+      await this.auditBestEffort(tx, {
+        ...auditFields(waiver!.id, params.createdBy, params.realUserId),
+        operation: 'CREATE',
+        changedFields: ['reason', 'expiresAt'],
+        reason: params.reason
+      })
+      return {
+        id: waiver!.id,
+        reason: waiver!.reason,
+        createdBy: waiver!.createdBy,
+        createdAt: waiver!.createdAt.toISOString(),
+        expiresAt: waiver!.expiresAt.toISOString()
+      }
     })
-
-    if (records.length === 0) {
-      throw createError({ statusCode: 404, message: 'Could not find the referenced violation to waive' })
-    }
-    const record = records[0]!
-    const waiver: Waiver = {
-      id: record.get('id'),
-      reason: record.get('reason'),
-      createdBy: record.get('createdBy'),
-      createdAt: record.get('createdAt')?.toString() || '',
-      expiresAt: record.get('expiresAt')?.toString() || ''
-    }
-
-    await this.attachAuditLogBestEffort('violations/attach-waiver-audit-log.cypher', {
-      waiverId: waiver.id,
-      operation: 'CREATE',
-      changedFields: ['reason', 'expiresAt'],
-      reason: params.reason,
-      userId: params.createdBy,
-      realUserId: params.realUserId ?? null
-    })
-
-    return waiver
   }
 
   async findForRevoke(id: string): Promise<WaiverForRevoke | null> {
-    const query = await loadQuery('violations/find-waiver-for-revoke.cypher')
-    const { records } = await this.executeQuery(query, { id })
-    if (records.length === 0) return null
-
-    const record = records[0]!
+    const [row] = await this.db.select({
+      id: waivers.id,
+      revokedAt: waivers.revokedAt,
+      type: violations.type,
+      complianceTeam: violations.teamName,
+      owner: teams.name
+    }).from(waivers)
+      .innerJoin(violations, eq(violations.id, waivers.violationId))
+      .leftJoin(systems, eq(systems.name, violations.systemName))
+      .leftJoin(teams, eq(teams.id, systems.ownerTeamId))
+      .where(eq(waivers.id, asUuid(id)))
+    if (!row) return null
     return {
-      id: record.get('id'),
-      revokedAt: record.get('revokedAt')?.toString() || null,
-      violationType: record.get('violationType'),
-      teamName: record.get('teamName')
+      id: row.id,
+      revokedAt: toIso(row.revokedAt),
+      violationType: LABELS[row.type],
+      teamName: row.type === 'compliance' ? row.complianceTeam : row.owner
     }
   }
 
   async revoke(id: string, revokedBy: string, realUserId?: string | null): Promise<boolean> {
-    const query = await loadQuery('violations/revoke-waiver.cypher')
-    const { records } = await this.executeQuery(query, { id, revokedBy })
-    if (records.length === 0) return false
-
-    await this.attachAuditLogBestEffort('violations/attach-waiver-audit-log.cypher', {
-      waiverId: id,
-      operation: 'REVOKE',
-      changedFields: ['revokedAt'],
-      reason: null,
-      userId: revokedBy,
-      realUserId: realUserId ?? null
+    return await this.db.transaction(async (tx) => {
+      const revoked = await tx.update(waivers).set({ revokedAt: sql`now()`, revokedBy })
+        .where(and(eq(waivers.id, asUuid(id)), isNull(waivers.revokedAt))).returning({ id: waivers.id })
+      if (revoked.length === 0) return false
+      await this.auditBestEffort(tx, { ...auditFields(id, revokedBy, realUserId), operation: 'REVOKE', changedFields: ['revokedAt'] })
+      return true
     })
-
-    return true
   }
+}
+
+function auditFields(id: string, userId: string, realUserId?: string | null) {
+  return { entityType: 'Waiver', entityId: id, entityLabel: id, source: 'API', userId, realUserId }
 }

@@ -1,3 +1,6 @@
+import { sql } from 'drizzle-orm'
+import { useDb } from '../utils/db'
+
 /**
  * @openapi
  * /health:
@@ -31,25 +34,10 @@
  */
 export default defineEventHandler(async (event) => {
   try {
-    const driver = useDriver()
-
-    // Verify connectivity
-    await driver.verifyAuthentication()
-
-    const { records } = await driver.executeQuery(await loadQuery('health/ping.cypher'))
-    
-    if (records && records.length > 0) {
-      return {
-        status: 'healthy',
-        database: 'connected',
-        timestamp: new Date().toISOString()
-      }
-    }
-    
-    setResponseStatus(event, 503)
+    await useDb().execute(sql`select 1`)
     return {
-      status: 'unhealthy',
-      database: 'no_results',
+      status: 'healthy',
+      database: 'connected',
       timestamp: new Date().toISOString()
     }
   } catch (error: unknown) {

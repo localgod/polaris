@@ -1,8 +1,9 @@
-import { BaseRepository } from './base.repository'
-import type { Record as Neo4jRecord } from 'neo4j-driver'
-import { buildOrderByClause, type SortConfig } from '../utils/sorting'
-import { loadQuery, injectWhereConditions, injectOrderBy, injectPlaceholder } from '../utils/query-loader'
+import { and, asc, count, eq, exists, inArray, or, sql, type SQL } from 'drizzle-orm'
+import { componentLicenses, components, licenses, systemComponents, technologies } from '../database/schema'
+import type { DbTransaction } from '../utils/db'
 import type { BusinessCriticality, SystemEnvironment } from '~~/types/api'
+import { containsText, orderByFrom, BaseRepository, toIso } from './base.repository'
+import { activeWaiver, licenseViolationKey } from './governance-sql'
 
 export interface License {
   id: string
@@ -71,370 +72,229 @@ export interface LicenseViolationFilters {
   sortOrder?: 'asc' | 'desc'
 }
 
-const violationSortConfig: SortConfig = {
-  allowedFields: {
-    componentName: 'comp.name',
-    componentVersion: 'comp.version',
-    licenseId: 'license.id',
-    systemName: 'sys.name',
-    teamName: 'team.name'
-  },
-  defaultOrderBy: 'team.name ASC, sys.name ASC, comp.name ASC'
+
+const usedByDirectly = sql`exists (
+  select 1 from system_components u where u.component_id = cl.component_id and u.is_direct
+)`
+const componentCount = (directOnly?: boolean) => sql<number>`(
+  select count(*)::int from component_licenses cl
+  where cl.license_id = "licenses"."id" ${directOnly ? sql`and ${usedByDirectly}` : sql``}
+)`
+
+const sortableViolations = {
+  componentName: sql`comp.name`,
+  componentVersion: sql`comp.version`,
+  licenseId: sql`license.id`,
+  systemName: sql`sys.name`,
+  teamName: sql`team.name`
 }
 
-const licenseSortConfig: SortConfig = {
-  allowedFields: {
-    spdxId: 'l.id',
-    name: 'l.name',
-    category: 'l.category',
-    osiApproved: 'l.osiApproved',
-    status: 'l.allowed',
-    componentCount: 'componentCount'
-  },
-  defaultOrderBy: 'componentCount DESC, l.id ASC'
+type ViolationRow = {
+  team_name: string; system_name: string; business_criticality: string | null; environment: string | null
+  component_name: string; component_version: string; component_purl: string | null
+  license_id: string; license_name: string; license_category: string | null
+  waiver_id: string | null; waiver_reason: string | null; waiver_expires_at: string | null
 }
 
-/**
- * Repository for license-related data access
- */
 export class LicenseRepository extends BaseRepository {
-  /**
-   * Count licenses with optional filtering
-   * 
-   * @param filters - Optional filters to apply
-   * @returns Number of licenses matching the filters
-   */
   async count(filters: LicenseFilters = {}): Promise<number> {
-    const { conditions, params } = this.buildFilterConditions(filters)
-    const query = injectWhereConditions(await loadQuery('licenses/count.cypher'), conditions)
-
-    const { records } = await this.executeQuery(query, params)
-    return records[0]?.get('total').toNumber() || 0
+    return await this.db.$count(licenses, this.matching(filters))
   }
 
-  /**
-   * Find all licenses with optional filtering
-   * 
-   * @param filters - Optional filters to apply
-   * @returns Array of licenses
-   */
+  /** With directOnly, both the list and the counts cover direct dependencies only. */
   async findAll(filters: LicenseFilters = {}): Promise<License[]> {
-    const { conditions, params } = this.buildFilterConditions(filters)
-
-    if (filters.limit !== undefined) {
-      params.offset = filters.offset || 0
-      params.limit = filters.limit
+    const used = componentCount(filters.directOnly)
+    const sortable = {
+      spdxId: licenses.id,
+      name: licenses.name,
+      category: licenses.category,
+      osiApproved: licenses.osiApproved,
+      status: licenses.allowed,
+      componentCount: used
     }
-
-    let query = injectWhereConditions(await loadQuery('licenses/find-all.cypher'), conditions)
-    query = injectOrderBy(query, buildOrderByClause({ sortBy: filters.sortBy, sortOrder: filters.sortOrder }, licenseSortConfig))
-    query = injectPlaceholder(query, 'PAGINATION', filters.limit !== undefined ? 'SKIP toInteger($offset) LIMIT toInteger($limit)' : '')
-
-    const { records } = await this.executeQuery(query, params)
-    return records.map(record => this.mapToLicense(record))
+    const query = this.db.select({ row: licenses, componentCount: used }).from(licenses)
+      .where(this.matching(filters))
+      .orderBy(orderByFrom(filters, sortable, sql`${used} desc`), licenses.id)
+      .$dynamic()
+    const rows = await (filters.limit === undefined ? query : query.limit(filters.limit).offset(filters.offset ?? 0))
+    return rows.map(toLicense)
   }
 
-  /**
-   * Find a license by ID
-   * 
-   * @param id - License ID (SPDX identifier)
-   * @returns License or null if not found
-   */
   async findById(id: string): Promise<License | null> {
-    const query = await loadQuery('licenses/find-by-id.cypher')
-
-    const { records } = await this.executeQuery(query, { id })
-    
-    if (records.length === 0) {
-      return null
-    }
-    
-    return this.mapToLicense(records[0]!)
+    const [found] = await this.db.select({ row: licenses, componentCount: componentCount() }).from(licenses)
+      .where(eq(licenses.id, id))
+    return found ? toLicense(found) : null
   }
 
-  /**
-   * Check if a license exists
-   * 
-   * @param id - License ID
-   * @returns True if license exists
-   */
   async exists(id: string): Promise<boolean> {
-    const query = await loadQuery('licenses/exists.cypher')
-
-    const { records } = await this.executeQuery(query, { id })
-    return records[0]?.get('exists') || false
+    return await this.db.$count(licenses, eq(licenses.id, id)) > 0
   }
 
-  /**
-   * Get license statistics
-   * 
-   * @returns License statistics
-   */
-  async getStatistics(): Promise<{
-    total: number
-    byCategory: Record<string, number>
-    osiApproved: number
-    deprecated: number
-  }> {
-    const query = await loadQuery('licenses/get-statistics.cypher')
+  async getStatistics(): Promise<{ total: number; byCategory: Record<string, number>; osiApproved: number; deprecated: number }> {
+    const rows = await this.db.select({
+      category: licenses.category,
+      total: count(),
+      osiApproved: sql<number>`(count(*) filter (where ${licenses.osiApproved}))::int`,
+      deprecated: sql<number>`(count(*) filter (where ${licenses.deprecated}))::int`
+    }).from(licenses).groupBy(licenses.category).orderBy(licenses.category)
 
-    const { records } = await this.executeQuery(query)
-    
-    if (records.length === 0) {
-      return {
-        total: 0,
-        byCategory: {},
-        osiApproved: 0,
-        deprecated: 0
-      }
-    }
-    
-    const record = records[0]!
-    const categories = record.get('categories') as Array<{ category: string; count: number }>
-    const byCategory: Record<string, number> = {}
-    
-    categories.forEach(cat => {
-      if (cat.category) {
-        byCategory[cat.category] = (byCategory[cat.category] || 0) + 1
-      }
-    })
-    
+    const sum = (field: 'total' | 'osiApproved' | 'deprecated') => rows.reduce((total, row) => total + row[field], 0)
     return {
-      total: record.get('total').toNumber(),
-      byCategory,
-      osiApproved: record.get('osiApproved').toNumber(),
-      deprecated: record.get('deprecated').toNumber()
+      total: sum('total'),
+      byCategory: Object.fromEntries(rows.flatMap(row => row.category ? [[row.category, row.total]] : [])),
+      osiApproved: sum('osiApproved'),
+      deprecated: sum('deprecated')
     }
   }
 
-  /**
-   * Update allowed status for a license
-   * 
-   * @param id - License ID
-   * @param allowed - New allowed status
-   * @returns True if license was updated
-   */
   async updateAllowedStatus(id: string, allowed: boolean, userId?: string, realUserId?: string | null): Promise<boolean> {
-    const query = await loadQuery('licenses/update-allowed-status.cypher')
-
-    const { records } = await this.executeQuery(query, { id, allowed })
-    const updated = (records[0]?.get('updated').toNumber() ?? 0) > 0
-
-    if (updated) {
-      const previousAllowed = records[0]!.get('previousAllowed')
-      await this.attachAuditLogBestEffort('licenses/attach-audit-log.cypher', {
-        items: [{
-          id,
-          entityLabel: records[0]!.get('name'),
-          operation: allowed ? 'ENABLE' : 'DISABLE',
-          previousStatus: previousAllowed === true ? 'enabled' : 'disabled',
-          newStatus: allowed ? 'enabled' : 'disabled'
-        }],
-        userId: userId || null,
-        realUserId: realUserId ?? null
-      })
-    }
-
-    return updated
+    return await this.db.transaction(async tx => await this.setAllowed(tx, [id], allowed, userId, realUserId) > 0)
   }
 
-  /**
-   * Get all allowed licenses
-   * 
-   * @returns Array of allowed licenses
-   */
   async getAllowedLicenses(): Promise<License[]> {
-    return this.findAll({ allowed: true })
+    return await this.findAll({ allowed: true })
   }
 
-  /**
-   * Bulk update allowed status for multiple licenses atomically
-   * 
-   * Uses a transaction to ensure all licenses are updated or none are.
-   * Validates that all licenses exist before updating.
-   * 
-   * @param licenseIds - Array of license IDs
-   * @param allowed - New allowed status
-   * @returns Number of licenses updated
-   * @throws Error if any license does not exist
-   */
+  /** Update every licence, or none if any of them doesn't exist. */
   async bulkUpdateAllowedStatus(licenseIds: string[], allowed: boolean, userId?: string, realUserId?: string | null): Promise<number> {
     if (licenseIds.length === 0) return 0
-
-    const query = await loadQuery('licenses/bulk-update-allowed-status.cypher')
-
-    const { records } = await this.executeQueryWithSession(query, { licenseIds, allowed })
-
-    // If no records returned, it means some licenses don't exist
-    if (records.length === 0) {
-      throw new Error('One or more licenses not found')
-    }
-
-    const updatedCount = records[0]?.get('updated')?.toNumber() || 0
-
-    // Additional check: if we expected to update licenses but got 0, something went wrong
-    if (updatedCount === 0 && licenseIds.length > 0) {
-      throw new Error('One or more licenses not found')
-    }
-
-    const updatedLicenses = records[0]!.get('updatedLicenses') as Array<{ id: string; name: string; previousAllowed: boolean | null }>
-    await this.attachAuditLogBestEffort('licenses/attach-audit-log.cypher', {
-      items: updatedLicenses.map(l => ({
-        id: l.id,
-        entityLabel: l.name,
-        operation: allowed ? 'ENABLE' : 'DISABLE',
-        previousStatus: l.previousAllowed === true ? 'enabled' : 'disabled',
-        newStatus: allowed ? 'enabled' : 'disabled'
-      })),
-      userId: userId || null,
-      realUserId: realUserId ?? null
+    const ids = [...new Set(licenseIds)]
+    return await this.db.transaction(async (tx) => {
+      const updated = await this.setAllowed(tx, ids, allowed, userId, realUserId)
+      if (updated !== ids.length) throw new Error('One or more licenses not found')
+      return updated
     })
-
-    return updatedCount
   }
 
-  /**
-   * Find components that use a specific license, with pagination
-   */
-  async findComponentsByLicenseId(
-    licenseId: string,
-    limit: number = 50,
-    offset: number = 0
-  ): Promise<{ data: LicenseComponent[]; total: number }> {
-    // Count query — always returns exactly one row
-    const countQuery = await loadQuery('licenses/find-components-by-license-id-count.cypher')
-    const { records: countRecords } = await this.executeQuery(countQuery, { licenseId })
-    const total = countRecords[0]?.get('total')?.toNumber() ?? 0
+  async findComponentsByLicenseId(licenseId: string, limit = 50, offset = 0): Promise<{ data: LicenseComponent[]; total: number }> {
+    const [rows, total] = await Promise.all([
+      this.db.select({
+        name: components.name,
+        version: components.version,
+        packageManager: components.packageManager,
+        type: components.type,
+        purl: components.purl,
+        systemCount: sql<number>`(select count(*)::int from ${systemComponents} where ${systemComponents.componentId} = ${components.id})`,
+        technologyName: technologies.name
+      }).from(componentLicenses)
+        .innerJoin(components, eq(components.id, componentLicenses.componentId))
+        .leftJoin(technologies, eq(technologies.id, components.technologyId))
+        .where(eq(componentLicenses.licenseId, licenseId))
+        .orderBy(asc(components.packageManager), components.name, components.version, components.id)
+        .limit(limit).offset(offset),
+      this.db.$count(componentLicenses, eq(componentLicenses.licenseId, licenseId))
+    ])
+    return { data: rows.map(row => ({ ...row, packageManager: row.packageManager as string })), total }
+  }
 
-    if (total === 0) {
-      return { data: [], total: 0 }
-    }
+  /** A licence nobody has reviewed counts as not allowed (ADR-0005). */
+  async findViolations(filters: LicenseViolationFilters = {}): Promise<{ data: LicenseViolation[]; total: number }> {
+    const contains = (column: SQL) => sql`position(lower(${filters.search}) in lower(${column})) > 0`
+    const from = sql`
+      from systems sys
+      join teams team on team.id = sys.owner_team_id
+      join system_components u on u.system_id = sys.id
+      join components comp on comp.id = u.component_id
+      join component_licenses cl on cl.component_id = comp.id
+      join licenses license on license.id = cl.license_id
+      left join lateral ${activeWaiver('license', licenseViolationKey(
+        sql`sys.name`, sql`coalesce(comp.purl, comp.name || '@' || comp.version)`, sql`license.id`
+      ))} w on true
+      where license.allowed is not true
+        ${filters.directOnly ? sql`and u.is_direct` : sql``}
+        ${filters.depScope ? sql`and u.scope = ${filters.depScope}` : sql``}
+        ${filters.includeWaived ? sql`` : sql`and w.id is null`}
+        ${filters.search
+          ? sql`and (${contains(sql`comp.name`)} or ${contains(sql`license.id`)} or ${contains(sql`sys.name`)} or ${contains(sql`team.name`)})`
+          : sql``}`
+    const page = filters.limit === undefined ? sql`` : sql`limit ${filters.limit} offset ${filters.offset ?? 0}`
 
-    // Data query — only runs when there are components to return
-    const dataQuery = await loadQuery('licenses/find-components-by-license-id.cypher')
-
-    const { records } = await this.executeQuery(dataQuery, { licenseId, limit, offset })
-
+    const [rows, counted] = await Promise.all([
+      this.db.execute<ViolationRow>(sql`
+        select team.name as team_name, sys.name as system_name, sys.business_criticality, sys.environment,
+          comp.name as component_name, comp.version as component_version, comp.purl as component_purl,
+          license.id as license_id, license.name as license_name, license.category as license_category,
+          w.id as waiver_id, w.reason as waiver_reason, w.expires_at as waiver_expires_at
+        ${from}
+        order by ${orderByFrom(filters, sortableViolations, sql`team.name, sys.name, comp.name`)},
+          team.name, sys.name, comp.name, comp.version, comp.id, license.id
+        ${page}
+      `),
+      this.db.execute<{ total: number }>(sql`select count(*)::int as total ${from}`)
+    ])
     return {
-      data: records.map(record => ({
-        name: record.get('name'),
-        version: record.get('version'),
-        packageManager: record.get('packageManager'),
-        type: record.get('type'),
-        purl: record.get('purl'),
-        systemCount: record.get('systemCount').toNumber(),
-        technologyName: record.get('technologyName')
+      data: rows.map(row => ({
+        teamName: row.team_name,
+        systemName: row.system_name,
+        systemBusinessCriticality: row.business_criticality as BusinessCriticality | null,
+        systemEnvironment: row.environment as SystemEnvironment | null,
+        componentName: row.component_name,
+        componentVersion: row.component_version,
+        componentPurl: row.component_purl,
+        licenseId: row.license_id,
+        licenseName: row.license_name,
+        licenseCategory: row.license_category,
+        waiver: row.waiver_id
+          ? { id: row.waiver_id, reason: row.waiver_reason!, expiresAt: new Date(row.waiver_expires_at!).toISOString() }
+          : null
       })),
-      total
+      total: counted[0]!.total
     }
   }
 
-  /**
-   * Find components using disallowed licenses
-   */
-  async findViolations(filters: LicenseViolationFilters = {}): Promise<{ data: LicenseViolation[], total: number }> {
-    const conditions: string[] = []
-    const params: Record<string, unknown> = {
-      directOnly: filters.directOnly ?? null,
-      depScope: filters.depScope ?? null,
-      includeWaived: filters.includeWaived ?? false,
-    }
-
-    if (filters.search) {
-      conditions.push('(toLower(comp.name) CONTAINS toLower($search) OR toLower(license.id) CONTAINS toLower($search) OR toLower(sys.name) CONTAINS toLower($search) OR toLower(team.name) CONTAINS toLower($search))')
-      params.search = filters.search
-    }
-
-    // Count query
-    const countQuery = injectWhereConditions(await loadQuery('licenses/find-violations-count.cypher'), conditions)
-    const { records: countRecords } = await this.executeQuery(countQuery, params)
-    const total = countRecords[0]?.get('total').toNumber() || 0
-
-    // Data query
-    if (filters.limit !== undefined) {
-      params.offset = filters.offset || 0
-      params.limit = filters.limit
-    }
-
-    let dataQuery = injectWhereConditions(await loadQuery('licenses/find-violations.cypher'), conditions)
-    dataQuery = injectOrderBy(dataQuery, buildOrderByClause({ sortBy: filters.sortBy, sortOrder: filters.sortOrder }, violationSortConfig))
-    dataQuery = injectPlaceholder(dataQuery, 'PAGINATION', filters.limit !== undefined ? 'SKIP toInteger($offset) LIMIT toInteger($limit)' : '')
-
-    const { records } = await this.executeQuery(dataQuery, params)
-    const data = records.map(record => ({
-      teamName: record.get('teamName'),
-      systemName: record.get('systemName'),
-      systemBusinessCriticality: record.get('systemBusinessCriticality') || null,
-      systemEnvironment: record.get('systemEnvironment') || null,
-      componentName: record.get('componentName'),
-      componentVersion: record.get('componentVersion'),
-      componentPurl: record.get('componentPurl'),
-      licenseId: record.get('licenseId'),
-      licenseName: record.get('licenseName'),
-      licenseCategory: record.get('licenseCategory'),
-      waiver: record.get('waiverId')
-        ? { id: record.get('waiverId'), reason: record.get('waiverReason'), expiresAt: record.get('waiverExpiresAt')?.toString() || '' }
-        : null
-    }))
-
-    return { data, total }
+  private matching(filters: LicenseFilters): SQL | undefined {
+    return and(
+      filters.category ? eq(licenses.category, filters.category) : undefined,
+      filters.osiApproved === undefined ? undefined : eq(licenses.osiApproved, filters.osiApproved),
+      filters.deprecated === undefined ? undefined : eq(licenses.deprecated, filters.deprecated),
+      filters.allowed === undefined ? undefined : filters.allowed ? eq(licenses.allowed, true) : sql`${licenses.allowed} is not true`,
+      filters.search ? or(containsText(licenses.id, filters.search), containsText(licenses.name, filters.search)) : undefined,
+      filters.directOnly
+        ? exists(this.db.select({ one: sql`1` }).from(componentLicenses)
+            .innerJoin(systemComponents, eq(systemComponents.componentId, componentLicenses.componentId))
+            .where(and(eq(componentLicenses.licenseId, licenses.id), eq(systemComponents.isDirect, true))))
+        : undefined
+    )
   }
 
-  /**
-   * Build WHERE conditions + bound params shared by count() and findAll()
-   */
-  private buildFilterConditions(filters: LicenseFilters): { conditions: string[]; params: Record<string, unknown> } {
-    const conditions: string[] = []
-    const params: Record<string, unknown> = {}
+  /** Update and audit the licences that exist, returning how many there were. */
+  private async setAllowed(
+    tx: DbTransaction, ids: string[], allowed: boolean, userId?: string, realUserId?: string | null
+  ): Promise<number> {
+    const found = await tx.select({ id: licenses.id, name: licenses.name, allowed: licenses.allowed }).from(licenses)
+      .where(inArray(licenses.id, ids)).orderBy(licenses.id).for('update')
+    if (found.length === 0) return 0
 
-    if (filters.category) {
-      conditions.push('l.category = $category')
-      params.category = filters.category
-    }
-
-    if (filters.osiApproved !== undefined) {
-      conditions.push('l.osiApproved = $osiApproved')
-      params.osiApproved = filters.osiApproved
-    }
-
-    if (filters.deprecated !== undefined) {
-      conditions.push('l.deprecated = $deprecated')
-      params.deprecated = filters.deprecated
-    }
-
-    if (filters.allowed !== undefined) {
-      conditions.push(filters.allowed ? 'l.allowed = true' : 'coalesce(l.allowed, false) = false')
-    }
-
-    if (filters.search) {
-      conditions.push('(toLower(l.id) CONTAINS toLower($search) OR toLower(l.name) CONTAINS toLower($search))')
-      params.search = filters.search
-    }
-
-    // Always bound: find-all.cypher/count.cypher reference $directOnly directly
-    // (not via the WHERE_CONDITIONS placeholder), so it must always be present.
-    params.directOnly = filters.directOnly ?? false
-
-    return { conditions, params }
+    await tx.update(licenses).set({ allowed, updatedAt: sql`now()` }).where(inArray(licenses.id, ids))
+    await this.auditBestEffort(tx, found.map(license => ({
+      operation: allowed ? 'ENABLE' : 'DISABLE',
+      entityType: 'License',
+      entityId: license.id,
+      entityLabel: license.name,
+      previousStatus: license.allowed ? 'enabled' : 'disabled',
+      newStatus: allowed ? 'enabled' : 'disabled',
+      changedFields: ['allowed'],
+      source: 'API',
+      userId,
+      realUserId
+    })))
+    return found.length
   }
+}
 
-  /**
-   * Map Neo4j record to License domain object
-   */
-  private mapToLicense(record: Neo4jRecord): License {
-    return {
-      id: record.get('id'),
-      name: record.get('name'),
-      spdxId: record.get('spdxId'),
-      osiApproved: record.get('osiApproved'),
-      url: record.get('url'),
-      category: record.get('category'),
-      text: record.get('text'),
-      deprecated: record.get('deprecated') || false,
-      allowed: record.get('allowed') || false,
-      createdAt: record.get('createdAt')?.toString() || '',
-      updatedAt: record.get('updatedAt')?.toString() || '',
-      componentCount: record.get('componentCount')?.toNumber() || 0
-    }
+function toLicense({ row, componentCount }: { row: typeof licenses.$inferSelect; componentCount: number }): License {
+  return {
+    id: row.id,
+    name: row.name as string,
+    spdxId: row.spdxId as string,
+    osiApproved: row.osiApproved,
+    url: row.url,
+    category: row.category,
+    text: row.text,
+    deprecated: row.deprecated ?? false,
+    allowed: row.allowed ?? false,
+    createdAt: toIso(row.createdAt) ?? '',
+    updatedAt: toIso(row.updatedAt) ?? '',
+    componentCount
   }
 }

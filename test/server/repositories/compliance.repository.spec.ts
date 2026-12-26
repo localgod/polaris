@@ -1,55 +1,81 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { eq } from 'drizzle-orm'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { policyExceptions, systems } from '../../../server/database/schema'
 import { ComplianceRepository } from '../../../server/repositories/compliance.repository'
-import { getTestContext, cleanupTestData, seed, type TestContext } from '../../fixtures/neo4j-test-helper'
-import type { Session } from 'neo4j-driver'
+import { SBOMRepository } from '../../../server/repositories/sbom.repository'
+import { ViolationRepository } from '../../../server/repositories/violation.repository'
+import { WaiverRepository } from '../../../server/repositories/waiver.repository'
+import { factories } from '../../fixtures/pg-factories'
+import { getPgTestContext, truncateAll, type PgTestContext } from '../../fixtures/pg-test-helper'
 
-const PREFIX = 'test_compliance_repo_'
-let ctx: TestContext
+let ctx: PgTestContext
 let repo: ComplianceRepository
-let session: Session
+const add = factories(() => ctx.db)
 
-beforeAll(async () => { ctx = await getTestContext() })
-afterAll(async () => { if (ctx.neo4jAvailable) await cleanupTestData(ctx.driver, { prefix: PREFIX }) })
-
-beforeEach(async () => {
-  if (!ctx.neo4jAvailable) return
-  await cleanupTestData(ctx.driver, { prefix: PREFIX })
-  repo = new ComplianceRepository(ctx.driver)
-  session = ctx.driver.session()
+beforeAll(async () => {
+  ctx = await getPgTestContext()
+  repo = new ComplianceRepository(ctx.db)
+})
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-afterEach(async () => { if (session) await session.close() })
+const later = new Date(Date.now() + 60_000)
 
-describe('[pin] ComplianceRepository', () => {
-  describe('findViolations()', () => {
-    it('should return empty array when no violations exist', async () => {
-      if (!ctx.neo4jAvailable) return
-      const result = await repo.findViolations()
+/** Vue is used by two systems of team Web. */
+beforeEach(async () => {
+  if (!ctx.available) return
+  await add.team('Web')
+  await add.system('Blog', 'Web')
+  await add.system('Shop', 'Web')
+  await ctx.db.update(systems).set({ environment: 'prod' }).where(eq(systems.name, 'Shop'))
+  await ctx.db.update(systems).set({ environment: 'dev' }).where(eq(systems.name, 'Blog'))
+  await add.technology('Vue')
+  await add.component('vue', { technology: 'Vue', usedBy: { Shop: { scope: 'runtime' }, Blog: { scope: 'dev', isDirect: false } } })
+  await new SBOMRepository(ctx.db).upsertTeamUsesTechnology('Shop')
+})
 
-      expect(Array.isArray(result)).toBe(true)
-    })
+describe('[contract] ComplianceRepository.findViolations() (ADR-0008)', () => {
+  it('reports a technology without a policy as unapproved', async () => {
+    expect(await repo.findViolations()).toEqual([{
+      team: 'Web', technology: 'Vue', type: null, systemCount: 2, systems: ['Blog', 'Shop'], violationType: 'unapproved',
+      notes: null, migrationTarget: null, waiver: null
+    }])
+  })
 
-    it('should detect version violations', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (team:Team { name: $team })
-        CREATE (sys:System { name: $sys })
-        CREATE (tech:Technology { name: $tech })
-        CREATE (comp:Component { name: $comp, version: '17.0.0', purl: 'pkg:npm/react@17.0.0' })
-        CREATE (team)-[:OWNS]->(sys)
-        CREATE (sys)-[:USES]->(comp)
-        CREATE (comp)-[:IS_VERSION_OF]->(tech)
-      `, {
-        team: `${PREFIX}team`, sys: `${PREFIX}system`,
-        tech: `${PREFIX}React`, comp: `${PREFIX}react`
-      })
+  it('reports only technologies to eliminate once there is a policy', async () => {
+    await add.policy('Vue', 'eliminate', { rationale: 'old', migrationTarget: 'Vue 3' })
+    expect(await repo.findViolations()).toMatchObject([{ violationType: 'eliminated', notes: 'old', migrationTarget: 'Vue 3' }])
+  })
 
-      const result = await repo.findViolations()
-      const violations = result.filter(v =>
-        v.technology === `${PREFIX}React` || v.system === `${PREFIX}system`
-      )
+  it.each(['invest', 'tolerate', 'migrate'])('accepts a technology classified as %s', async (time) => {
+    await add.policy('Vue', time)
+    expect(await repo.findViolations()).toEqual([])
+  })
 
-      expect(violations.length).toBeGreaterThanOrEqual(0)
-    })
+  it('applies a team exception only in its environment', async () => {
+    const policyId = await add.policy('Vue', 'eliminate')
+    const exception = { policyId, time: 'tolerate', reason: 'r', approver: 'a', scope: 'team' as const, scopeName: 'Web', expiresAt: later }
+    await ctx.db.insert(policyExceptions).values({ ...exception, environment: 'prod' })
+    expect(await repo.findViolations()).toHaveLength(1)
+
+    await ctx.db.insert(policyExceptions).values(exception)
+    expect(await repo.findViolations()).toEqual([])
+  })
+
+  it('hides waived violations unless asked for', async () => {
+    await new ViolationRepository(ctx.db).reconcileComplianceViolations([{ teamName: 'Web', technologyName: 'Vue' }], new Date().toISOString())
+    await new WaiverRepository(ctx.db).create('compliance', { teamName: 'Web', technologyName: 'Vue' }, { reason: 'ok', expiresAt: later.toISOString(), createdBy: 'u' })
+
+    expect(await repo.findViolations()).toEqual([])
+    expect(await repo.findViolations({ includeWaived: true })).toMatchObject([{ waiver: { reason: 'ok', expiresAt: later.toISOString() } }])
+  })
+
+  it('can be limited to direct use or one scope', async () => {
+    expect(await repo.findViolations({ directOnly: true })).toMatchObject([{ systems: ['Shop'] }])
+    expect(await repo.findViolations({ depScope: 'dev' })).toMatchObject([{ systems: ['Blog'] }])
+    expect(await repo.findViolations({ depScope: 'test' })).toEqual([])
   })
 })

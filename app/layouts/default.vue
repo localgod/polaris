@@ -406,7 +406,7 @@ const docsMenuItems = computed<NavigationMenuItem[][]>(() => [
       to: '/docs/access-model'
     },
     {
-      label: 'Graph Model',
+      label: 'Data Model',
       icon: 'i-lucide-git-branch',
       to: '/docs/architecture/graph-model'
     },

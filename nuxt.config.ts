@@ -40,7 +40,6 @@ export default defineNuxtConfig({
     '@nuxt/eslint',
     '@nuxt/image',
     '@nuxt/test-utils',
-    'nuxt-neo4j',
     '@sidebase/nuxt-auth',
   ],
 
@@ -62,15 +61,6 @@ export default defineNuxtConfig({
       trustHost: shouldTrustAuthHost
     },
     globalAppMiddleware: false // We'll protect specific routes/actions, not the whole app
-  },
-
-  neo4j: {
-    uri: process.env.NEO4J_URI || 'bolt://localhost:7687',
-    auth: {
-      type: 'basic',
-      username: process.env.NEO4J_USERNAME || 'neo4j',
-      password: process.env.NEO4J_PASSWORD || 'devpassword'
-    }
   },
 
   devServer: {
@@ -119,11 +109,11 @@ export default defineNuxtConfig({
       },
       'components:cleanup-orphaned': {
         handler: './server/tasks/components/cleanup-orphaned.ts',
-        description: 'Delete Component nodes no longer used by any system and not claimed by a Technology'
+        description: 'Delete components no longer used by any system and not claimed by a Technology'
       },
       'violations:reconcile': {
         handler: './server/tasks/violations/reconcile.ts',
-        description: 'Reconcile computed license/compliance/version-constraint violation sets against tracked violation nodes'
+        description: 'Reconcile computed license/compliance/version-constraint violation sets against tracked violations'
       }
     }
   }

@@ -1,14 +1,17 @@
-import { teamService } from '../../../services/singletons'
-
 /**
  * @openapi
  * /teams/{name}/approvals:
  *   get:
  *     tags:
  *       - Teams
- *     summary: Get team approvals
+ *     summary: "[Deprecated] Get team approvals"
  *     description: |
- *       Retrieves all technology-level approvals for a specific team, with TIME framework values.
+ *       **This endpoint is deprecated and no longer returns data.**
+ *
+ *       Team-level TIME approvals have been replaced by organization-level TechnologyPolicy.
+ *       Use `GET /api/teams/{name}/usage` to see how a team's technologies are governed.
+ *
+ *       See ADR-0008 and ADR-0009 for the rationale.
  *     parameters:
  *       - in: path
  *         name: name
@@ -17,66 +20,16 @@ import { teamService } from '../../../services/singletons'
  *           type: string
  *         description: Team name
  *     responses:
- *       200:
- *         description: Team approvals retrieved successfully
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 success:
- *                   type: boolean
- *                 data:
- *                   type: object
- *                   properties:
- *                     team:
- *                       type: string
- *                     technologyApprovals:
- *                       type: array
- *                       items:
- *                         type: object
- *             example:
- *               success: true
- *               data:
- *                 team: frontend-team
- *                 technologyApprovals:
- *                   - technology: react
- *                     type: framework
- *                     time: invest
- *                     approvedAt: "2024-01-15T10:00:00Z"
- *                     approvedBy: architecture-team
- *                     notes: Approved for all new projects
- *       400:
- *         description: Team name is required
- *       404:
- *         description: Team not found
+ *       410:
+ *         description: Gone — team-level approvals replaced by org-level TechnologyPolicy
  */
-export default defineEventHandler(async (event) => {
-  try {
-    const name = getRouterParam(event, 'name')
-    
-    if (!name) {
-      throw createError({
-        statusCode: 400,
-        message: 'Team name is required'
-      })
-    }
-    
-    const result = await teamService.findApprovals(name)
-    
-    return {
-      success: true,
-      data: result
-    }
-  } catch (error: unknown) {
-    if (error && typeof error === 'object' && 'statusCode' in error) {
-      throw error
-    }
-    
-    const errorMessage = error instanceof Error ? error.message : 'Failed to fetch team approvals'
-    throw createError({
-      statusCode: 500,
-      message: errorMessage
-    })
-  }
+export default defineEventHandler(() => {
+  throw createError({
+    statusCode: 410,
+    statusMessage: 'Gone',
+    message:
+      'Team-level TIME approvals are no longer available. ' +
+      'Use GET /api/teams/{name}/usage to see how the technologies a team uses are governed. ' +
+      'See ADR-0009 for details.'
+  })
 })
