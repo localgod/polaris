@@ -63,3 +63,10 @@ export function anyId(column: AnyColumn, ids: string[]): SQL {
 export function chunk<T>(rows: T[], size = 1000): T[][] {
   return Array.from({ length: Math.ceil(rows.length / size) }, (_, i) => rows.slice(i * size, (i + 1) * size))
 }
+
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+
+/** Ids come from URLs. A malformed one should mean "not found", not a database error. */
+export function asUuid(id: string): string {
+  return UUID.test(id) ? id : '00000000-0000-0000-0000-000000000000'
+}
