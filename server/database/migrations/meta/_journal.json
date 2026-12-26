@@ -43,6 +43,13 @@
       "when": 1798275693981,
       "tag": "0005_technology_requires_component",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798276124121,
+      "tag": "0006_approvals_history",
+      "breakpoints": true
     }
   ]
 }

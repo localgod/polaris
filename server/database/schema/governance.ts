@@ -121,3 +121,23 @@ export const waivers = pgTable('waivers', {
   revokedAt: timestamptz('revoked_at'),
   revokedBy: text('revoked_by')
 }, table => [index('waivers_violation_id_idx').on(table.violationId)])
+
+/**
+ * The team approvals that policies replaced (ADR-0008), kept for reference.
+ * Filled once by schema/scripts/neo4j-to-postgres.ts. The application doesn't use it.
+ */
+export const approvalsHistory = pgTable('approvals_history', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  teamName: text('team_name').notNull(),
+  technologyName: text('technology_name').notNull(),
+  time: text('time'),
+  environment: text('environment'),
+  notes: text('notes'),
+  migrationTarget: text('migration_target'),
+  approvedBy: text('approved_by'),
+  approvedAt: timestamptz('approved_at'),
+  deprecatedAt: timestamptz('deprecated_at'),
+  eolDate: timestamptz('eol_date'),
+  /** When ADR-0008's migration turned the approval into a policy. */
+  migratedAt: timestamptz('migrated_at')
+})

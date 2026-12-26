@@ -33,7 +33,7 @@ Move all persistence to PostgreSQL 17, using Drizzle ORM, drizzle-kit and postgr
 
 - Work lands on `main` in small PRs. Postgres code stays unused by the running application until one cutover PR switches every repository.
 - Repositories keep their public method signatures, so services and API handlers are not rewritten. The exception is the removal of `APPROVES` reads, described below.
-- At cutover, writes are frozen, a one-off script copies the data, and the Neo4j volume is kept for one release as the rollback path.
+- At cutover, writes are frozen, a one-off script (`npm run db:copy`) copies the data, and the Neo4j volume is kept for one release as the rollback path.
 
 ### Data model rules
 
@@ -42,6 +42,13 @@ Move all persistence to PostgreSQL 17, using Drizzle ORM, drizzle-kit and postgr
 3. **Legacy `APPROVES` data is archived, not ported.** It is copied to a read-only `approvals_history` table, and the remaining reads are removed. `TechnologyPolicy` is already authoritative (ADR-0008). The technology impact graph and a team's stewarded technologies then show the policy, or the team's exception to it, instead of the old approval.
 4. **User ids are text and can change.** Claiming an invite replaces a placeholder id, so foreign keys to `users.id` use `ON UPDATE CASCADE`. Other entities use generated UUIDs with a unique constraint on their natural key.
 5. **Text sorts by code point.** Databases use the built-in `C.UTF-8` locale, which matches Neo4j's ordering. A language-specific locale would reorder lists and shift pagination.
+
+### Copying the data
+
+- The copy is one transaction into an empty database. It keeps everything or nothing.
+- It stops at any label, link or property it has no rule for, and lists every problem at once. Leaving something behind has to be chosen, either in the rules or with `--ignore`.
+- It lists what it leaves out. That includes waivers and health snapshots that are no longer linked to anything, which already have no effect.
+- `--dry-run` does all of this and then rolls back. Run it against production data well before the cutover.
 
 ### Query translation rules
 
