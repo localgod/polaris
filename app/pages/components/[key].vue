@@ -104,17 +104,23 @@
                     size="sm"
                   />
                   <div v-if="component.externalReferences.length > 0" class="flex flex-wrap gap-2">
-                    <UButton
+                    <template
                       v-for="reference in component.externalReferences"
                       :key="`${reference.type}:${reference.url}`"
-                      :to="reference.url"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      :label="reference.type"
-                      icon="i-lucide-external-link"
-                      variant="outline"
-                      size="sm"
-                    />
+                    >
+                      <!-- URLs come from uploaded SBOMs, so only http(s) ones are safe to link. -->
+                      <UButton
+                        v-if="isHttpUrl(reference.url)"
+                        :to="reference.url"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        :label="reference.type"
+                        icon="i-lucide-external-link"
+                        variant="outline"
+                        size="sm"
+                      />
+                      <code v-else class="break-all text-sm">{{ reference.type }}: {{ reference.url }}</code>
+                    </template>
                   </div>
                 </div>
               </template>

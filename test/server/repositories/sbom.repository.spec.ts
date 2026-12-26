@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
 import { SBOMRepository } from '../../../server/repositories/sbom.repository'
+import { ComponentRepository } from '../../../server/repositories/component.repository'
 import { getTestContext, cleanupTestData, seed, type TestContext } from '../../fixtures/neo4j-test-helper'
 import type { Session } from 'neo4j-driver'
 
@@ -109,6 +110,43 @@ describe('SBOMRepository', () => {
 
       expect(secondScan.addedComponents).toEqual([])
       expect(secondScan.componentsUpdated).toBeGreaterThanOrEqual(1)
+    })
+  })
+
+  describe('[contract] external references round trip (#1123)', () => {
+    it('should return imported external references from the list, grouped and detail reads', async () => {
+      if (!ctx.neo4jAvailable) return
+      const system = `${PREFIX}extref-system`
+      const name = `${PREFIX}extref-lib`
+      const purl = `pkg:npm/${name}@1.0.0`
+      // The URL starts with PREFIX so cleanupTestData also removes the ExternalReference node.
+      const externalReferences = [{ type: 'vcs', url: `${PREFIX}extref-repo.git` }]
+      await seed(ctx.driver, 'CREATE (:System { name: $system })', { system })
+
+      await repo.persistSBOM({
+        systemName: system,
+        repositoryUrl: `https://github.com/${PREFIX}org/extref-repo`,
+        format: 'cyclonedx',
+        timestamp: new Date(),
+        dependencies: [],
+        componentUsage: new Map(),
+        components: [{
+          name, version: '1.0.0', purl, packageManager: 'npm',
+          cpe: null, bomRef: null, type: 'library', group: null, scope: null,
+          hashes: [], licenses: [], copyright: null, supplier: null,
+          author: null, publisher: null, homepage: null, description: null,
+          externalReferences
+        }]
+      })
+
+      const componentRepo = new ComponentRepository(ctx.driver)
+      const list = await componentRepo.findAll({ system })
+      const grouped = await componentRepo.findAllGrouped({ system })
+      const detail = await componentRepo.findByIdentity({ purl })
+
+      expect(list.data[0]?.externalReferences).toEqual(externalReferences)
+      expect(grouped.data[0]?.versionDetails[0]?.externalReferences).toEqual(externalReferences)
+      expect(detail?.externalReferences).toEqual(externalReferences)
     })
   })
 

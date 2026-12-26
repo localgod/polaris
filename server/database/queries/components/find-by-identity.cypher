@@ -13,7 +13,7 @@ OPTIONAL MATCH (c)-[:IS_VERSION_OF]->(tech:Technology)
 OPTIONAL MATCH (sys:System)-[u:USES]->(c)
 OPTIONAL MATCH (c)-[:HAS_HASH]->(h:Hash)
 OPTIONAL MATCH (c)-[:HAS_LICENSE]->(l:License)
-OPTIONAL MATCH (c)-[:HAS_REFERENCE]->(ref:ExternalReference)
+OPTIONAL MATCH (c)-[:HAS_EXTERNAL_REF]->(ref:ExternalReference)
 WITH c, tech,
      collect(DISTINCT {name: sys.name, scope: u.scope, isDirect: u.isDirect}) as systems,
      collect(DISTINCT {algorithm: h.algorithm, value: h.value}) as hashes,
