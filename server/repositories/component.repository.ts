@@ -3,7 +3,10 @@ import type { Record as Neo4jRecord } from 'neo4j-driver'
 import type { Component, ComponentDetail, DependencyNode, DependencyScope, GroupedComponent, GroupedComponentVersion, License } from '~~/types/api'
 import type { ComponentIdentity } from '~~/utils/component-identity'
 import { buildOrderByClause, type SortConfig } from '../utils/sorting'
-import semver from 'semver'
+import {
+  buildDependencyTree, compareGroupedVersions, dedupeLicenses, formatVersionRange, stripPurlVersion,
+  type DependencyPath, type DependencyPathNode
+} from '../utils/component-views'
 
 export interface ComponentFilters {
   search?: string
@@ -94,24 +97,6 @@ export interface VersionSprawlRaw {
   versionCount: number
   versionBreakdown: VersionSprawlVersionBreakdownRaw[]
   affectedSystemCount: number
-}
-
-interface DependencyPathNode {
-  elementId: string
-  name: string
-  group?: string | null
-  version: string
-  packageManager?: string | null
-  purl?: string | null
-  scope?: DependencyScope | null
-}
-
-interface DependencyPath {
-  nodes: DependencyPathNode[]
-}
-
-type MutableDependencyNode = DependencyNode & {
-  children: MutableDependencyNode[]
 }
 
 const componentSortConfig: SortConfig = {
@@ -406,7 +391,7 @@ export class ComponentRepository extends BaseRepository {
     const root = record.get('root') as DependencyPathNode
     const paths = (record.get('paths') ?? []) as DependencyPath[]
 
-    const tree = this.buildDependencyTree(root, paths, filters.limit)
+    const tree = buildDependencyTree(root, paths, filters.limit)
     const pathCount = record.get('pathCount').toNumber()
     const reachedPathLimit = pathCount >= params.pathLimit
 
@@ -561,83 +546,6 @@ export class ComponentRepository extends BaseRepository {
     }))
   }
 
-  private buildDependencyTree(
-    root: DependencyPathNode,
-    paths: DependencyPath[],
-    limit: number
-  ): Omit<ComponentDependencyTree, 'maxDepth' | 'systemExists'> {
-    const dependencies: MutableDependencyNode[] = []
-    const uniqueNodeKeys = new Set<string>()
-    const rootKey = this.getDependencyNodeKey(root)
-    let hasCircularDependencies = false
-    let truncated = false
-
-    for (const path of paths) {
-      let siblings = dependencies
-      const ancestors = new Set<string>([rootKey])
-
-      for (let index = 0; index < path.nodes.length; index += 1) {
-        const pathNode = path.nodes[index]
-        if (!pathNode?.name || !pathNode.version) break
-
-        const nodeKey = this.getDependencyNodeKey(pathNode)
-        const isCircular = ancestors.has(nodeKey)
-        let treeNode = siblings.find(node => this.getDependencyNodeKey(node) === nodeKey)
-
-        if (!treeNode) {
-          if (!uniqueNodeKeys.has(nodeKey) && uniqueNodeKeys.size >= limit) {
-            truncated = true
-            break
-          }
-
-          treeNode = {
-            name: pathNode.name,
-            group: pathNode.group ?? null,
-            version: pathNode.version,
-            packageManager: pathNode.packageManager ?? null,
-            purl: pathNode.purl ?? null,
-            scope: pathNode.scope ?? null,
-            isDirect: index === 0,
-            depth: index + 1,
-            children: []
-          }
-          siblings.push(treeNode)
-        }
-
-        uniqueNodeKeys.add(nodeKey)
-
-        if (isCircular) {
-          treeNode.isCircular = true
-          hasCircularDependencies = true
-          break
-        }
-
-        ancestors.add(nodeKey)
-        siblings = treeNode.children
-      }
-    }
-
-    return {
-      dependencies,
-      totalCount: uniqueNodeKeys.size,
-      hasCircularDependencies,
-      truncated
-    }
-  }
-
-  private getDependencyNodeKey(node: {
-    elementId?: string
-    purl?: string | null
-    packageManager?: string | null
-    group?: string | null
-    name: string
-    version: string
-  }): string {
-    return node.purl
-      ?? node.elementId
-      ?? `${node.packageManager ?? ''}:${node.group ?? ''}:${node.name}@${node.version}`
-  }
-
   /**
    * Map Neo4j record to Component domain object
    */
@@ -757,47 +665,6 @@ export class ComponentRepository extends BaseRepository {
     }
   }
 
-}
-
-function compareGroupedVersions(a: GroupedComponentVersion, b: GroupedComponentVersion): number {
-  const semverA = semver.valid(a.version)
-  const semverB = semver.valid(b.version)
-
-  if (semverA && semverB) {
-    return semver.compare(semverA, semverB)
-  }
-
-  const dateA = Date.parse(a.publishedDate ?? a.releaseDate ?? '')
-  const dateB = Date.parse(b.publishedDate ?? b.releaseDate ?? '')
-  if (!Number.isNaN(dateA) && !Number.isNaN(dateB) && dateA !== dateB) {
-    return dateA - dateB
-  }
-
-  return a.version.localeCompare(b.version, undefined, { numeric: true, sensitivity: 'base' })
-}
-
-function formatVersionRange(versions: string[]): string | null {
-  if (versions.length === 0) return null
-  if (versions.length === 1) return versions[0]!
-  if (versions.length <= 3) return versions.join(', ')
-  return `${versions[0]} - ${versions[versions.length - 1]}`
-}
-
-function dedupeLicenses(licenses: License[]): License[] {
-  const deduped = new Map<string, License>()
-  for (const license of licenses) {
-    const key = license.id || license.name
-    if (!key || deduped.has(key)) continue
-    deduped.set(key, license)
-  }
-  return [...deduped.values()]
-}
-
-function stripPurlVersion(purl: string | null): string | null {
-  if (!purl) return null
-  const lastSlash = purl.lastIndexOf('/')
-  const lastAt = purl.lastIndexOf('@')
-  return lastAt > lastSlash ? purl.slice(0, lastAt) : purl
 }
 
 function toNumber(value: unknown): number {

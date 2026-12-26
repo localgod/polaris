@@ -15,6 +15,13 @@
       "when": 1798274025003,
       "tag": "0001_audit_log_systems_technologies",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798274580345,
+      "tag": "0002_components_sbom",
+      "breakpoints": true
     }
   ]
 }
