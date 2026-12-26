@@ -34,6 +34,7 @@ npm run seed              # Seed development data
 # Postgres (not used by the application yet, see ADR-0009)
 npm run db:generate       # Generate a migration from server/database/schema/
 npm run db:migrate        # Apply Postgres migrations to DATABASE_URL
+npm run db:copy -- --dry-run  # Try copying Neo4j into an empty Postgres database
 
 # Talk to the running dev server (Nuxt CLI v4)
 npx nuxt task list                        # List the Nitro tasks the server exposes
@@ -72,6 +73,8 @@ database until cutover, so do not call `useDb()` from code the application runs.
 - `server/utils/db.ts` — connection (`useDb()`)
 - `server/repositories/postgres/` — `Pg*Repository` classes. Each implements the public methods of
   its Neo4j counterpart (`RepositoryContract`), so change both when a signature changes
+- `schema/scripts/graph-copy.ts` — how each node and link is copied. A new node property needs a
+  column, or the copy stops
 - `test/server/repositories/postgres/` — specs, using `test/fixtures/pg-test-helper.ts`
 
 ### Response Conventions

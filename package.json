@@ -73,7 +73,8 @@
     "schema:dump": "tsx schema/scripts/dump-schema.ts",
     "docs:api": "tsx server/scripts/generate-openapi.ts",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate"
+    "db:migrate": "drizzle-kit migrate",
+    "db:copy": "tsx schema/scripts/neo4j-to-postgres.ts"
   },
   "dependencies": {
     "@cyclonedx/cdxgen": "^12.9.3",
