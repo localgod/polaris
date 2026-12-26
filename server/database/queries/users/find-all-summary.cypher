@@ -14,4 +14,4 @@ RETURN u.id as id,
        u.githubUsername as githubUsername,
        u.inviteToken as inviteToken,
        teamCount
-ORDER BY u.createdAt DESC
+ORDER BY {{ORDER_BY}}
