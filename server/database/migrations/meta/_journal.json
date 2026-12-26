@@ -8,6 +8,48 @@
       "when": 1798273165379,
       "tag": "0000_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798274025003,
+      "tag": "0001_audit_log_systems_technologies",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798274580345,
+      "tag": "0002_components_sbom",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798275013263,
+      "tag": "0003_governance",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798275443934,
+      "tag": "0004_health_jobs",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798275693981,
+      "tag": "0005_technology_requires_component",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798276124121,
+      "tag": "0006_approvals_history",
+      "breakpoints": true
     }
   ]
 }

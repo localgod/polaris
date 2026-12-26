@@ -33,19 +33,26 @@ Move all persistence to PostgreSQL 17, using Drizzle ORM, drizzle-kit and postgr
 
 - Work lands on `main` in small PRs. Postgres code stays unused by the running application until one cutover PR switches every repository.
 - Repositories keep their public method signatures, so services and API handlers are not rewritten. The exception is the removal of `APPROVES` reads, described below.
-- At cutover, writes are frozen, a one-off script copies the data, and the Neo4j volume is kept for one release as the rollback path.
+- At cutover, writes are frozen, a one-off script (`npm run db:copy`) copies the data, and the Neo4j volume is kept for one release as the rollback path.
 
 ### Data model rules
 
-1. **A Technology always has a Component (ADR-0004).** Deleting a System keeps any component that a Technology claims, matching the existing orphan cleanup. Today the delete removes such components and can leave a Technology with none. With that path closed, a deferred constraint trigger enforces the rule.
+1. **A Technology always has a Component (ADR-0004).** Deleting a System keeps any component that a Technology claims, matching the existing orphan cleanup. Today the delete removes such components and can leave a Technology with none. With that path closed, a deferred constraint trigger enforces the rule. Linking a component that belongs to another Technology moves it, and is refused with a 409 when it is the other Technology's last one.
 2. **A Technology has at most one steward team**, stored as a nullable `technologies.steward_team_id`. This matches what the update flow already writes. The data copy must report technologies with several stewards and stop until someone picks one.
-3. **Legacy `APPROVES` data is archived, not ported.** It is copied to a read-only `approvals_history` table, and the remaining reads are removed. `TechnologyPolicy` is already authoritative (ADR-0008).
+3. **Legacy `APPROVES` data is archived, not ported.** It is copied to a read-only `approvals_history` table, and the remaining reads are removed. `TechnologyPolicy` is already authoritative (ADR-0008). The technology impact graph and a team's stewarded technologies then show the policy, or the team's exception to it, instead of the old approval.
 4. **User ids are text and can change.** Claiming an invite replaces a placeholder id, so foreign keys to `users.id` use `ON UPDATE CASCADE`. Other entities use generated UUIDs with a unique constraint on their natural key.
 5. **Text sorts by code point.** Databases use the built-in `C.UTF-8` locale, which matches Neo4j's ordering. A language-specific locale would reorder lists and shift pagination.
 
+### Copying the data
+
+- The copy is one transaction into an empty database. It keeps everything or nothing.
+- It stops at any label, link or property it has no rule for, and lists every problem at once. Leaving something behind has to be chosen, either in the rules or with `--ignore`.
+- It lists what it leaves out. That includes waivers and health snapshots that are no longer linked to anything, which already have no effect.
+- `--dry-run` does all of this and then rolls back. Run it against production data well before the cutover.
+
 ### Query translation rules
 
-1. **The dependency tree must still report cycles.** The recursive query returns the repeated component with a flag and then stops expanding that path. Filtering the repeated component out would break `isCircular` and `hasCircularDependencies`.
+1. **The dependency tree must still report cycles.** The walk returns the repeated component and then stops expanding that path. Filtering the repeated component out would break `isCircular` and `hasCircularDependencies`. The walk runs one query per level instead of one recursive query, because the number of paths can grow exponentially with depth.
 2. **Dependency references are resolved within one import.** SPDX ids are unique only within a document, so matching `bomRef` across all components can create false `DEPENDS_ON` edges.
 3. **SBOM import is one transaction**, including team usage and the last-scan time. It removes duplicate keys before upserting, because `ON CONFLICT DO UPDATE` rejects them within a statement. It also upserts in a fixed order, because concurrent imports share components and could deadlock.
 4. **Best-effort audit writes inside a transaction use a savepoint.** Otherwise a failed audit write would abort the operation it records.

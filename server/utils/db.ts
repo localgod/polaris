@@ -3,6 +3,7 @@ import postgres from 'postgres'
 import * as schema from '../database/schema'
 
 export type Db = PostgresJsDatabase<typeof schema>
+export type DbTransaction = Parameters<Parameters<Db['transaction']>[0]>[0]
 
 export interface DbConnection {
   db: Db
