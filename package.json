@@ -1,6 +1,6 @@
 {
   "name": "polaris",
-  "version": "0.6.235",
+  "version": "0.6.236",
   "description": "Enterprise technology catalog built with Nuxt 4 and PostgreSQL",
   "type": "module",
   "private": true,
