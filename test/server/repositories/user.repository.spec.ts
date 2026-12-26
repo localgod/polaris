@@ -197,6 +197,22 @@ describe('UserRepository', () => {
     })
   })
 
+  describe('[pin] findAllSummary()', () => {
+    it('should apply the requested sort, and default to newest first', async () => {
+      if (!ctx.neo4jAvailable) return
+      await seed(ctx.driver, `
+        CREATE (:User { id: $a, email: $a, name: 'Adam', role: 'user', provider: 'github', createdAt: datetime() - duration('PT2H') })
+        CREATE (:User { id: $z, email: $z, name: 'Zoe', role: 'user', provider: 'github', createdAt: datetime() })
+      `, { a: `${PREFIX}sort-a`, z: `${PREFIX}sort-z` })
+      const names = async (...args: Parameters<UserRepository['findAllSummary']>) =>
+        (await repo.findAllSummary(...args)).filter(u => u.id.startsWith(PREFIX)).map(u => u.name)
+
+      expect(await names({ sortBy: 'name', sortOrder: 'asc' })).toEqual(['Adam', 'Zoe'])
+      expect(await names({ sortBy: 'name', sortOrder: 'desc' })).toEqual(['Zoe', 'Adam'])
+      expect(await names()).toEqual(['Zoe', 'Adam'])
+    })
+  })
+
   describe('[contract] assignTeams()', () => {
     it('should assign user to teams and return updated user', async () => {
       if (!ctx.neo4jAvailable) return
