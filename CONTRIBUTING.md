@@ -1,6 +1,6 @@
 # Contributing to Polaris
 
-Thank you for your interest in contributing to Polaris! This document provides guidelines for contributing to this Nuxt 4 + Neo4j project.
+Thank you for your interest in contributing to Polaris! This document provides guidelines for contributing to this Nuxt 4 + PostgreSQL project.
 
 ## Quick Start
 
@@ -22,12 +22,16 @@ Thank you for your interest in contributing to Polaris! This document provides g
    - Open in VS Code with Dev Containers extension
    - Reopen in Container when prompted
    - Everything starts automatically:
-     - Yes Neo4j service
+     - Yes PostgreSQL service
      - Yes Environment variables (`.env` created)
      - Yes Dependencies installed
 
 3. **Verify setup**:
    ```bash
+   # Create the tables and add sample teams
+   npm run db:migrate
+   npm run seed
+
    # Start Nuxt dev server
    npm run dev
    
@@ -38,8 +42,8 @@ Thank you for your interest in contributing to Polaris! This document provides g
 ### Manual Setup (without Dev Container)
 
 ```bash
-# Start Neo4j
-cd .devcontainer && docker compose up -d neo4j && cd ..
+# Start PostgreSQL
+cd .devcontainer && docker compose up -d postgres && cd ..
 
 # Create .env file
 cp .env.example .env
@@ -48,7 +52,7 @@ cp .env.example .env
 npm install
 
 # Run migrations
-npm run migrate:up
+npm run db:migrate
 
 # Start dev server
 npm run dev
@@ -104,10 +108,9 @@ polaris/
 │   ├── api/               # API endpoints (HTTP layer)
 │   ├── services/          # Business logic layer
 │   ├── repositories/      # Data access layer
-│   └── database/queries/  # Cypher query files
+│   └── database/          # Table definitions and migrations
 ├── schema/                # Database management (standalone)
-│   ├── migrations/        # Cypher migration files
-│   ├── scripts/          # Migration CLI tools
+│   ├── scripts/          # Migration, seeding and data copy scripts
 │   └── fixtures/         # Test data
 ├── test/                  # Test files (Gherkin-style BDD)
 │   ├── api/              # API endpoint tests
@@ -131,9 +134,9 @@ git checkout -b feature/your-feature-name
 
 **Frontend/API changes**: Edit files in `app/` or `server/`
 
-**Database changes**: Create migrations in `schema/migrations/`
+**Database changes**: Edit `server/database/schema/`, then generate a migration
 ```bash
-npm run migrate:create your_migration_name
+npm run db:generate -- --name your_migration_name
 ```
 
 **Tests**: Add tests in `tests/features/`
@@ -269,11 +272,9 @@ vi.mock('../../../server/repositories/component.repository')
 
 **3. Repository Layer Tests** - Use test database, test queries
 ```typescript
-import neo4j from 'neo4j-driver'
-import { cleanupTestData } from '../../fixtures/db-cleanup'
-
-const TEST_PREFIX = 'test_component_repo_'
-// Test database queries with proper isolation
+import { getPgTestContext, truncateAll } from '../../fixtures/pg-test-helper'
+import { factories } from '../../fixtures/pg-factories'
+// Runs against its own database, emptied before each test
 ```
 
 **For complete examples and patterns, see:**
@@ -283,95 +284,27 @@ const TEST_PREFIX = 'test_component_repo_'
 
 ### Test Data Isolation
 
-All test data must use the `test_` prefix:
-
-```typescript
-const TEST_PREFIX = 'test_myfeature_'
-
-// Create test data
-await session.run(`
-  CREATE (n:Node {name: $name})
-`, { name: `${TEST_PREFIX}node1` })
-
-// Clean up after tests
-await cleanupTestData(driver, { prefix: TEST_PREFIX })
-```
-
-See the [Test Data Isolation](test/README.md#test-data-isolation) section for details.
+Repository specs use a separate database, so test data needs no prefixes. See the [Test Data Isolation](test/README.md#test-data-isolation) section for details.
 
 ## Database Management
 
 ### Schema Overview
 
-The `schema/` directory contains:
-- **migrations/** - Version-controlled schema changes
-- **scripts/** - Migration and seeding tools
-- **fixtures/** - Test data for seeding
+- `server/database/schema/` defines the tables. It is the source of truth.
+- `server/database/migrations/` holds the generated SQL migrations.
+- `schema/scripts/` holds the migration, seeding and data copy scripts, and `schema/fixtures/` their data.
 
 ### Migrations
-
-**Creating Migrations:**
-
-```bash
-# Create new migration
-npm run migrate:create your_migration_name
-
-# This creates two files:
-# - YYYY-MM-DD_HHMMSS_your_migration_name.up.cypher (forward)
-# - YYYY-MM-DD_HHMMSS_your_migration_name.down.cypher (rollback)
-```
-
-**Migration Structure:**
-
-```cypher
-/*
- * Migration: Brief description
- * Version: YYYY.MM.DD.HHMMSS
- * Author: Your Name
- * 
- * Description:
- * Detailed description of what this migration does
- */
-
-// Your Cypher statements here
-CREATE CONSTRAINT ...;
-CREATE INDEX ...;
-```
-
-**Testing Migrations:**
-
-```bash
-# Check status
-npm run migrate:status
-
-# Apply migrations
-npm run migrate:up
-
-# Validate without applying
-npm run migrate:validate
-
-# Rollback last migration
-npm run migrate:down
-
-# Run migration tests
-Migration/test scripts are declared in `package.json`. Run `npm run` to list available scripts and execute the migration test script by name.
-```
-
-**Migration Directories:**
-- `common/` - Applied to all environments
-- `dev/` - Development-only (test data, etc.)
-- `prod/` - Production-only (if needed)
-
-### PostgreSQL Migrations
-
-Polaris is moving to PostgreSQL ([ADR-0009](docs/architecture/decisions/0009-migrate-to-postgresql.md)).
-The application does not use it yet.
 
 1. Change the tables in `server/database/schema/`.
 2. Run `npm run db:generate -- --name describe_the_change` and review the generated SQL.
 3. Run `npm run db:migrate` to apply it to `DATABASE_URL`.
 
 Commit the schema change and its migration together. CI fails if they don't match.
+There are no down migrations: undo a change with a new migration.
+
+`schema/migrations/` holds the migrations of the former Neo4j database. Don't add to them
+([ADR-0009](docs/architecture/decisions/0009-migrate-to-postgresql.md)).
 
 ### Database Seeding
 
@@ -420,39 +353,17 @@ curl -X POST /api/admin/users/<userId>/tokens \
 The token will be displayed once and should be stored securely. Use it with the `Authorization: Bearer <token>` header for API requests.
 
 **What Gets Seeded:**
-- 5 Teams (Frontend Platform, Backend Platform, Data Platform, DevOps, Security)
-- 10 Technologies (React, Vue, Node.js, PostgreSQL, Neo4j, etc.)
-- 7 Versions with approval status and EOL dates
-- 6 Policies (governance rules)
-- 5 Systems (Customer Portal, API Gateway, Analytics Dashboard, etc.)
-- 9 Components with SBOM data (react@18.2.0, vue@3.3.4, etc.)
-  - Package URLs (purl) for universal identification
-  - Multiple cryptographic hashes (SHA-256, SHA-512)
-  - SPDX license identifiers
-  - External references (source code, docs, issues)
-  - Supplier and provenance information
-- 1 Repository (github.com/company/monorepo)
+
+- `npm run seed` adds the teams in `schema/fixtures/tech-catalog.json`.
+- `npm run seed:github` also imports the repositories in `schema/fixtures/github-repos.json`, and creates technologies from the components it finds.
 
 The seeding system is idempotent - you can run it multiple times without creating duplicates.
 
 ## API Development
 
-### Nuxt Configuration
+### Database Connection
 
-The application uses the `nuxt-neo4j` module for database connectivity. Configuration is in `nuxt.config.ts`:
-
-```typescript
-neo4j: {
-  uri: process.env.NEO4J_URI || 'bolt://localhost:7687',
-  auth: {
-    type: 'basic',
-    username: process.env.NEO4J_USERNAME || 'neo4j',
-    password: process.env.NEO4J_PASSWORD || 'devpassword'
-  }
-}
-```
-
-The Neo4j connection is available throughout your Nuxt application via the `useNeo4j()` composable.
+The application connects to `DATABASE_URL` through `useDb()` in `server/utils/db.ts`. Only repositories use it.
 
 ### Available Scripts
 
@@ -463,10 +374,8 @@ npm run build            # Build for production
 npm run preview          # Preview production build
 
 # Database
-npm run migrate:up       # Apply migrations
-npm run migrate:down     # Rollback last migration
-npm run migrate:status   # Check migration status
-npm run migrate:create   # Create new migration
+npm run db:generate      # Generate a migration from the table definitions
+npm run db:migrate       # Apply migrations
 npm run seed             # Seed database with test data
 npm run seed:clear       # Clear and reseed database
 
@@ -483,49 +392,21 @@ npm run mdlint           # Lint markdown files
 # lints staged files. Skip it once with `git commit --no-verify`.
 ```
 
-### Using Neo4j in API Routes
+### Querying the Database
 
-The project uses `nuxt-neo4j` module for database access:
+Handlers call a service, and services call a repository. Only repositories build queries:
 
 ```typescript
-// server/api/example.get.ts
-export default defineEventHandler(async () => {
-  const driver = useDriver()
-  
-  try {
-    const { records } = await driver.executeQuery(`
-      MATCH (t:Technology)
-      RETURN t.name as name, t.status as status
-      ORDER BY t.name
-    `)
-    
-    return records.map(record => ({
-      name: record.get('name'),
-      status: record.get('status')
-    }))
-  } catch (error) {
-    throw createError({
-      statusCode: 500,
-      message: 'Failed to fetch technologies'
-    })
+// server/repositories/example.repository.ts
+export class ExampleRepository extends BaseRepository {
+  async findNames(): Promise<string[]> {
+    const rows = await this.db.select({ name: teams.name }).from(teams).orderBy(teams.name)
+    return rows.map(row => row.name)
   }
-})
+}
 ```
 
-**Best Practices:**
-- Use `useDriver()` composable (no need to close connections)
-- Always use try-catch for error handling
-- Return consistent response formats
-- Use parameterized queries to prevent injection
-- Keep queries focused and efficient
-
-### Example Queries
-
-See `schema/fixtures/example-queries.cypher` for common query patterns:
-- Finding technologies by status
-- Getting team ownership
-- Checking policy compliance
-- Querying system dependencies
+Drizzle passes values as parameters, also inside the `sql` template. Never build SQL from strings.
 
 ## Code Style
 
@@ -540,17 +421,9 @@ See `schema/fixtures/example-queries.cypher` for common query patterns:
 
 - Use proper error handling with try-catch
 - Return consistent response formats
-- Use `useDriver()` for Neo4j access
+- Reach the database through a service and its repository
 - Document expected inputs/outputs
 - Use parameterized queries
-
-### Cypher Migrations
-
-- One migration per logical change
-- Include both `up` and `down` migrations
-- Add descriptive metadata comments
-- Test migrations before committing
-- Use constraints and indexes appropriately
 
 ## CI/CD Pipeline
 
@@ -562,13 +435,9 @@ Every pull request runs:
 2. **Test** - All tests with coverage reporting
 3. **Build** - Production build verification
 
-### Neo4j in CI
+### Databases in CI
 
-Tests run against a real Neo4j instance in GitHub Actions:
-- Neo4j 5 Community Edition
-- APOC plugin included
-- Health checks ensure service is ready
-- Credentials: `neo4j/testpassword`
+Repository, integration and end-to-end tests run against PostgreSQL 17. Neo4j also starts for the layers that still have specs of the former database.
 
 ### Coverage Reports
 
@@ -585,7 +454,8 @@ Pull requests automatically receive:
 The dev container automatically provides:
 - Node.js 24
 - Docker CLI wired to the host daemon
-- Neo4j 5.26 Community Edition (auto-starts)
+- PostgreSQL 17 (auto-starts)
+- Neo4j 5.26 (auto-starts), only to copy old data from
 - Environment variables (`.env` auto-created)
 - Dependencies (`npm ci`, auto-installed) and Playwright Chromium
 - Claude Code CLI plus the MCP servers in `.mcp.json`
@@ -595,56 +465,32 @@ The dev container automatically provides:
   - ESLint
   - Error Lens
 
-### Neo4j Access
+### Database Access
 
-**Neo4j Browser**: http://localhost:7474
-- Username: `neo4j`
-- Password: `devpassword`
+`postgres://polaris:devpassword@localhost:5432/polaris`
 
-**Bolt Connection**: `bolt://localhost:7687`
+```bash
+docker compose -f .devcontainer/docker-compose.yml exec postgres psql -U polaris
+```
 
 ### Manual Service Management
 
-If needed, manually control Neo4j:
-
 ```bash
-# Start Neo4j
-cd .devcontainer && docker compose up -d neo4j
-
-# Stop Neo4j
-cd .devcontainer && docker compose stop neo4j
-
-# Restart Neo4j
-cd .devcontainer && docker compose restart neo4j
-
-# View logs
-docker compose -f .devcontainer/docker-compose.yml logs neo4j
+docker compose -f .devcontainer/docker-compose.yml up -d postgres      # start
+docker compose -f .devcontainer/docker-compose.yml restart postgres    # restart
+docker compose -f .devcontainer/docker-compose.yml logs postgres       # logs
 ```
 
 ## Troubleshooting
 
-### Neo4j Not Starting
+### Database Not Starting
 
-**Check status:**
-```bash
-docker ps --filter "name=neo4j"
-```
-
-**View logs:**
-```bash
-docker compose -f .devcontainer/docker-compose.yml logs neo4j
-```
-
-**Restart:**
-```bash
-bash .devcontainer/scripts/post-create.sh
-```
+If the dev container predates the `postgres` service, rebuild it. Otherwise check the logs, as above.
+"Relation does not exist" means that the tables are missing: run `npm run db:migrate`.
 
 ### Tests Failing
 
-**Neo4j not ready:**
-- Wait 10-20 seconds after starting Neo4j
-- Check Neo4j logs for errors
+**Repository tests skipped:** no PostgreSQL server is running on `localhost:5432`.
 
 **Coverage notes:**
 - If coverage is low for a component, consider adding targeted unit or integration tests to improve confidence.

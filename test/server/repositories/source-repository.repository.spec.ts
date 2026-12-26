@@ -1,94 +1,43 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { repositories } from '../../../server/database/schema'
 import { SourceRepositoryRepository } from '../../../server/repositories/source-repository.repository'
-import { getTestContext, cleanupTestData, seed, type TestContext } from '../../fixtures/neo4j-test-helper'
-import type { Session } from 'neo4j-driver'
+import { factories } from '../../fixtures/pg-factories'
+import { getPgTestContext, truncateAll, type PgTestContext } from '../../fixtures/pg-test-helper'
 
-const PREFIX = 'test_srcrepo_'
-let ctx: TestContext
+let ctx: PgTestContext
 let repo: SourceRepositoryRepository
-let session: Session
+const add = factories(() => ctx.db)
 
-beforeAll(async () => { ctx = await getTestContext() })
-afterAll(async () => { if (ctx.neo4jAvailable) await cleanupTestData(ctx.driver, { prefix: PREFIX }) })
-
-beforeEach(async () => {
-  if (!ctx.neo4jAvailable) return
-  await cleanupTestData(ctx.driver, { prefix: PREFIX })
-  repo = new SourceRepositoryRepository(ctx.driver)
-  session = ctx.driver.session()
+beforeAll(async () => {
+  ctx = await getPgTestContext()
+  repo = new SourceRepositoryRepository(ctx.db)
+})
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-afterEach(async () => { if (session) await session.close() })
-
 describe('[pin] SourceRepositoryRepository', () => {
-  describe('findAll()', () => {
-    it('should return repositories', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Repository { url: $url, name: $name })
-      `, { url: `https://github.com/${PREFIX}org/repo`, name: `${PREFIX}repo` })
+  it('creates a repository linked to a system, then finds it', async () => {
+    await add.system('Shop')
+    const created = await repo.createWithSystem({ url: 'https://example.com/shop', name: 'shop', systemName: 'Shop' })
 
-      const result = await repo.findAll()
-
-      expect(result.length).toBeGreaterThanOrEqual(1)
-    })
+    expect(created).toMatchObject({ url: 'https://example.com/shop', name: 'shop', lastSbomScanAt: null, systemCount: 1 })
+    expect(await repo.findByUrl('https://example.com/shop')).toEqual(created)
+    expect(await repo.findAll()).toEqual([created])
+    expect(await repo.findByUrl('https://example.com/other')).toBeNull()
   })
 
-  describe('findByUrl()', () => {
-    it('should return null for non-existent URL', async () => {
-      if (!ctx.neo4jAvailable) return
-      expect(await repo.findByUrl(`https://github.com/${PREFIX}nonexistent`)).toBeNull()
-    })
-
-    it('should return repository when it exists', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Repository { url: $url, name: $name })
-      `, { url: `https://github.com/${PREFIX}org/find-repo`, name: `${PREFIX}find-repo` })
-
-      const result = await repo.findByUrl(`https://github.com/${PREFIX}org/find-repo`)
-
-      expect(result).not.toBeNull()
-      expect(result!.name).toBe(`${PREFIX}find-repo`)
-    })
+  it('stores nothing when the system does not exist', async () => {
+    await expect(repo.createWithSystem({ url: 'https://example.com/x', name: 'x', systemName: 'Ghost' })).rejects.toThrow()
+    expect(await ctx.db.$count(repositories)).toBe(0)
   })
 
-  describe('updateLastScan()', () => {
-    it('should update scan timestamps for an existing repository', async () => {
-      if (!ctx.neo4jAvailable) return
-      const url = `https://github.com/${PREFIX}org/scanned-repo`
-      await seed(ctx.driver, `
-        CREATE (:Repository { url: $url, name: $name })
-      `, { url, name: `${PREFIX}scanned-repo` })
+  it('records the time of the last scan', async () => {
+    await ctx.db.insert(repositories).values({ url: 'https://example.com/shop', name: 'shop' })
+    await repo.updateLastScan('https://example.com/shop')
 
-      await repo.updateLastScan(url)
-      const result = await repo.findByUrl(url)
-
-      expect(result).not.toBeNull()
-      expect(result!.lastSbomScanAt).not.toBeNull()
-      expect(result!.updatedAt).not.toBeNull()
-    })
-  })
-
-  describe('createWithSystem()', () => {
-    it('should create repository linked to a system', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:System { name: $sys })
-        CREATE (:Team { name: $team })
-      `, { sys: `${PREFIX}my-system`, team: `${PREFIX}my-team` })
-
-      await repo.createWithSystem({
-        url: `https://github.com/${PREFIX}org/new-repo`,
-        name: `${PREFIX}new-repo`,
-        systemName: `${PREFIX}my-system`,
-        teamName: `${PREFIX}my-team`
-      })
-
-      const result = await repo.findByUrl(`https://github.com/${PREFIX}org/new-repo`)
-
-      expect(result).not.toBeNull()
-      expect(result!.name).toBe(`${PREFIX}new-repo`)
-    })
+    expect((await repo.findByUrl('https://example.com/shop'))!.lastSbomScanAt).not.toBeNull()
   })
 })

@@ -1,458 +1,230 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import {
+  auditLogs, policyExceptions, repositories, systemRepositories, systems, teamManagers, teamMembers, teams, users, versionConstraints, versionConstraintTeams
+} from '../../../server/database/schema'
+import { SBOMRepository } from '../../../server/repositories/sbom.repository'
 import { TeamRepository } from '../../../server/repositories/team.repository'
-import { getTestContext, cleanupTestData, seed, type TestContext } from '../../fixtures/neo4j-test-helper'
-import type { Session } from 'neo4j-driver'
+import { ViolationRepository } from '../../../server/repositories/violation.repository'
+import { WaiverRepository } from '../../../server/repositories/waiver.repository'
+import { factories } from '../../fixtures/pg-factories'
+import { getPgTestContext, truncateAll, type PgTestContext } from '../../fixtures/pg-test-helper'
 
-const PREFIX = 'test_team_repo_'
-let ctx: TestContext
+let ctx: PgTestContext
 let repo: TeamRepository
-let session: Session
+const add = factories(() => ctx.db)
 
-beforeAll(async () => { ctx = await getTestContext() })
-afterAll(async () => { if (ctx.neo4jAvailable) await cleanupTestData(ctx.driver, { prefix: PREFIX }) })
-
-beforeEach(async () => {
-  if (!ctx.neo4jAvailable) return
-  await cleanupTestData(ctx.driver, { prefix: PREFIX })
-  repo = new TeamRepository(ctx.driver)
-  session = ctx.driver.session()
+beforeAll(async () => {
+  ctx = await getPgTestContext()
+  repo = new TeamRepository(ctx.db)
+})
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-afterEach(async () => { if (session) await session.close() })
+async function addTeams(...names: string[]) {
+  const rows = await ctx.db.insert(teams).values(names.map(name => ({ name }))).returning()
+  return Object.fromEntries(rows.map(row => [row.name, row.id]))
+}
 
 describe('TeamRepository', () => {
   describe('[pin] findAll()', () => {
-    it('should return teams', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Team { name: $t1, responsibilityArea: 'Backend' })
-        CREATE (:Team { name: $t2, responsibilityArea: 'Frontend' })
-      `, { t1: `${PREFIX}backend`, t2: `${PREFIX}frontend` })
+    it('counts members, systems and technologies separately', async () => {
+      const team = await addTeams('Busy', 'Empty')
+      await ctx.db.insert(users).values(['a', 'b'].map(id => ({ id, email: '', provider: 'github' })))
+      await ctx.db.insert(teamMembers).values(['a', 'b'].map(userId => ({ userId, teamId: team.Busy! })))
+      await ctx.db.insert(systems).values(['s1', 's2', 's3'].map(name => ({ name, ownerTeamId: team.Busy })))
+      await add.technology('Vue', 'Busy')
 
-      const { data } = await repo.findAll()
-      const test = data.filter(t => t.name.startsWith(PREFIX))
+      const { data, total } = await repo.findAll()
 
-      expect(test.length).toBeGreaterThanOrEqual(2)
-    })
-
-    it('should return correct memberCount', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Team { name: $team })
-        CREATE (u1:User { id: $u1, email: $e1, name: 'Member 1', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (u2:User { id: $u2, email: $e2, name: 'Member 2', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (u1)-[:MEMBER_OF]->(t)
-        CREATE (u2)-[:MEMBER_OF]->(t)
-      `, {
-        team: `${PREFIX}counted`,
-        u1: `${PREFIX}member1`, e1: `${PREFIX}m1@test.com`,
-        u2: `${PREFIX}member2`, e2: `${PREFIX}m2@test.com`
-      })
-
-      const { data } = await repo.findAll()
-      const team = data.find(t => t.name === `${PREFIX}counted`)
-
-      expect(team).toBeDefined()
-      expect(team!.memberCount).toBe(2)
-    })
-
-    it('should return 0 memberCount for team with no members', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Team { name: $team })
-      `, { team: `${PREFIX}empty` })
-
-      const { data } = await repo.findAll()
-      const team = data.find(t => t.name === `${PREFIX}empty`)
-
-      expect(team).toBeDefined()
-      expect(team!.memberCount).toBe(0)
-    })
-  })
-
-  describe('[pin] findByName()', () => {
-    it('should return null for non-existent team', async () => {
-      if (!ctx.neo4jAvailable) return
-      expect(await repo.findByName(`${PREFIX}nonexistent`)).toBeNull()
-    })
-
-    it('should return team when it exists', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `CREATE (:Team { name: $n, responsibilityArea: 'Platform' })`, { n: `${PREFIX}platform` })
-
-      const team = await repo.findByName(`${PREFIX}platform`)
-
-      expect(team).not.toBeNull()
-      expect(team!.name).toBe(`${PREFIX}platform`)
-    })
-
-    it('should return empty members/systems/technologies for a team with none', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `CREATE (:Team { name: $n })`, { n: `${PREFIX}bare` })
-
-      const team = await repo.findByName(`${PREFIX}bare`)
-
-      expect(team!.members).toEqual([])
-      expect(team!.systems).toEqual([])
-      expect(team!.technologies).toEqual([])
-    })
-
-    it('should list members with role derived from CAN_MANAGE', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Team { name: $team })
-        CREATE (u1:User { id: $u1, email: $e1, name: 'Regular Member', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (u2:User { id: $u2, email: $e2, name: 'Team Lead', role: 'user', provider: 'github', createdAt: datetime() })
-        CREATE (u1)-[:MEMBER_OF]->(t)
-        CREATE (u2)-[:MEMBER_OF]->(t)
-        CREATE (u2)-[:CAN_MANAGE]->(t)
-      `, {
-        team: `${PREFIX}staffed`,
-        u1: `${PREFIX}u1`, e1: `${PREFIX}u1@test.com`,
-        u2: `${PREFIX}u2`, e2: `${PREFIX}u2@test.com`
-      })
-
-      const team = await repo.findByName(`${PREFIX}staffed`)
-
-      expect(team!.members).toEqual(expect.arrayContaining([
-        { name: 'Regular Member', email: `${PREFIX}u1@test.com`, role: 'Member' },
-        { name: 'Team Lead', email: `${PREFIX}u2@test.com`, role: 'Manager' }
-      ]))
-      expect(team!.members).toHaveLength(2)
-    })
-
-    it('should list owned systems and stewarded technologies', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Team { name: $team })
-        CREATE (s:System { name: $sys, businessCriticality: 'high', environment: 'prod' })
-        CREATE (tech:Technology { name: $tech, type: 'framework' })
-        CREATE (t)-[:OWNS]->(s)
-        CREATE (t)-[:STEWARDED_BY]->(tech)
-        CREATE (t)-[:APPROVES { time: 'invest' }]->(tech)
-      `, {
-        team: `${PREFIX}owner2`, sys: `${PREFIX}sys1`, tech: `${PREFIX}tech1`
-      })
-
-      const team = await repo.findByName(`${PREFIX}owner2`)
-
-      expect(team!.systems).toEqual([
-        { name: `${PREFIX}sys1`, businessCriticality: 'high', environment: 'prod' }
-      ])
-      expect(team!.technologies).toEqual([
-        { name: `${PREFIX}tech1`, type: 'framework', timeCategory: 'invest', relationship: 'Steward' }
+      expect(total).toBe(2)
+      expect(data).toEqual([
+        { name: 'Busy', email: null, responsibilityArea: null, memberCount: 2, systemCount: 3, technologyCount: 1 },
+        { name: 'Empty', email: null, responsibilityArea: null, memberCount: 0, systemCount: 0, technologyCount: 0 }
       ])
     })
-  })
 
-  describe('[pin] exists()', () => {
-    it('should return false for non-existent team', async () => {
-      if (!ctx.neo4jAvailable) return
-      expect(await repo.exists(`${PREFIX}nonexistent`)).toBe(false)
-    })
+    it('pages and searches, reporting the total before paging', async () => {
+      await addTeams('Platform A', 'Platform B', 'Platform C', 'Design')
 
-    it('should return true for existing team', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `CREATE (:Team { name: $n })`, { n: `${PREFIX}exists` })
+      const { data, total } = await repo.findAll({ sortBy: 'name', sortOrder: 'desc' }, 1, 1, 'PLATFORM')
 
-      expect(await repo.exists(`${PREFIX}exists`)).toBe(true)
+      expect(data.map(team => team.name)).toEqual(['Platform B'])
+      expect(total).toBe(3)
     })
   })
 
-  describe('[pin] countOwnedSystems()', () => {
-    it('should return 0 when team owns no systems', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `CREATE (:Team { name: $n })`, { n: `${PREFIX}no-systems` })
-
-      expect(await repo.countOwnedSystems(`${PREFIX}no-systems`)).toBe(0)
-    })
-
-    it('should count owned systems', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Team { name: $team })
-        CREATE (s1:System { name: $s1 })
-        CREATE (s2:System { name: $s2 })
-        CREATE (t)-[:OWNS]->(s1)
-        CREATE (t)-[:OWNS]->(s2)
-      `, { team: `${PREFIX}owner`, s1: `${PREFIX}sys1`, s2: `${PREFIX}sys2` })
-
-      expect(await repo.countOwnedSystems(`${PREFIX}owner`)).toBe(2)
-    })
-  })
-
-  describe('[pin] delete()', () => {
-    it('should delete a team', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `CREATE (:Team { name: $n })`, { n: `${PREFIX}to-delete` })
-
-      expect(await repo.exists(`${PREFIX}to-delete`)).toBe(true)
-      await repo.delete(`${PREFIX}to-delete`, 'test-user', {})
-      expect(await repo.exists(`${PREFIX}to-delete`)).toBe(false)
-    })
-  })
-
-  describe('[pin] create() and update()', () => {
-    it('should create team and write audit entry', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      const name = await repo.create({
-        name: `${PREFIX}created`,
-        email: 'created@example.com',
-        responsibilityArea: 'Platform',
-        userId: 'user-1',
+  describe('[pin] create(), update() and delete()', () => {
+    it('writes an audit entry for each change', async () => {
+      await repo.create({ name: 'Old', email: null, responsibilityArea: 'Web', userId: 'admin' })
+      const changes = { name: { before: 'Old', after: 'New' } }
+      const renamed = await repo.update({
+        name: 'Old', newName: 'New', email: 'new@example.com', responsibilityArea: 'Web',
+        changedFields: ['name'], changes, userId: 'admin', realUserId: 'real'
       })
+      expect(renamed).toBe('New')
+      expect(await repo.findAllNames()).toEqual(['New'])
+      expect(await repo.exists('Old')).toBe(false)
+      expect(await repo.exists('New')).toBe(true)
 
-      expect(name).toBe(`${PREFIX}created`)
-      const audit = await session.run(
-        `MATCH (a:AuditLog {entityType: 'Team', entityId: $name, operation: 'CREATE'}) RETURN count(a) AS c`,
-        { name }
-      )
-      expect(audit.records[0]!.get('c').toNumber()).toBe(1)
+      await repo.delete('New', 'admin', {})
+      expect(await repo.exists('New')).toBe(false)
+
+      const entries = await ctx.db.select().from(auditLogs).orderBy(auditLogs.timestamp)
+      expect(entries).toMatchObject([
+        { operation: 'CREATE', entityType: 'Team', entityId: 'Old', changes: { responsibilityArea: { before: null, after: 'Web' } } },
+        { operation: 'UPDATE', entityId: 'New', changedFields: ['name'], changes, realUserId: 'real' },
+        { operation: 'DELETE', entityId: 'New', userId: 'admin' }
+      ])
     })
 
-    it('should update existing team and return updated name', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `CREATE (:Team { name: $name, email: null, responsibilityArea: null })`, { name: `${PREFIX}updatable` })
+    it('fails to update an unknown team', async () => {
+      await expect(repo.update({
+        name: 'Ghost', newName: 'Ghost', email: null, responsibilityArea: null, changedFields: [], changes: {}, userId: 'admin'
+      })).rejects.toThrow()
+    })
 
-      const updatedName = await repo.update({
-        name: `${PREFIX}updatable`,
-        newName: `${PREFIX}renamed`,
-        email: 'renamed@example.com',
-        responsibilityArea: 'Security',
-        changedFields: ['name', 'email', 'responsibilityArea'],
-        changes: {
-          name: { before: `${PREFIX}updatable`, after: `${PREFIX}renamed` },
-          email: { before: null, after: 'renamed@example.com' },
-          responsibilityArea: { before: null, after: 'Security' },
-        },
-        userId: 'user-1',
+    it('leaves owned systems and stewarded technologies in place when their team is deleted', async () => {
+      const team = await addTeams('Leaving')
+      await ctx.db.insert(systems).values({ name: 'Shop', ownerTeamId: team.Leaving })
+      await add.technology('Vue', 'Leaving')
+
+      await repo.delete('Leaving', 'admin', {})
+
+      expect(await repo.findStewardshipGaps()).toEqual({
+        unstewardedTechnologies: 1, sampleTechnologies: ['Vue'], unownedSystems: 1, sampleSystems: ['Shop']
       })
-
-      expect(updatedName).toBe(`${PREFIX}renamed`)
-      expect(await repo.exists(`${PREFIX}renamed`)).toBe(true)
-      expect(await repo.exists(`${PREFIX}updatable`)).toBe(false)
     })
   })
 
-  describe('[pin] findAllNames()', () => {
-    it('should return all team names', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Team { name: $t1 })
-        CREATE (:Team { name: $t2 })
-      `, { t1: `${PREFIX}names-a`, t2: `${PREFIX}names-b` })
-
-      const names = await repo.findAllNames()
-      expect(names).toContain(`${PREFIX}names-a`)
-      expect(names).toContain(`${PREFIX}names-b`)
-    })
-  })
-
-  describe('[pin] findApprovals()', () => {
-    it('should return technology approvals', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (team:Team { name: $team })
-        CREATE (tech:Technology { name: $tech, type: 'library', vendor: 'ACME' })
-        CREATE (team)-[:APPROVES { time: 'tolerate', notes: 'ok' }]->(tech)
-      `, { team: `${PREFIX}approver`, tech: `${PREFIX}tech` })
-
-      const result = await repo.findApprovals(`${PREFIX}approver`)
-
-      expect(result.team).toBe(`${PREFIX}approver`)
-      expect(result.technologyApprovals.some(a => a.technology === `${PREFIX}tech`)).toBe(true)
+  describe('[pin] ownership and stewardship', () => {
+    beforeEach(async () => {
+      if (!ctx.available) return
+      const team = await addTeams('Owner', 'Other')
+      await ctx.db.insert(systems).values([{ name: 'Shop', ownerTeamId: team.Owner }, { name: 'Orphan' }])
+      await add.technology('Vue', 'Owner')
+      await add.technology('Loose')
     })
 
-    it('should throw when team does not exist', async () => {
-      if (!ctx.neo4jAvailable) return
-      await expect(repo.findApprovals(`${PREFIX}missing`)).rejects.toThrow()
+    it('checks whether any of the given teams owns a system or stewards a technology', async () => {
+      expect(await repo.ownsSystem(['Other', 'Owner'], 'Shop')).toBe(true)
+      expect(await repo.ownsSystem(['Other'], 'Shop')).toBe(false)
+      expect(await repo.ownsSystem([], 'Shop')).toBe(false)
+      expect(await repo.stewardsTechnology(['Other', 'Owner'], 'Vue')).toBe(true)
+      expect(await repo.stewardsTechnology(['Other'], 'Vue')).toBe(false)
+      expect(await repo.stewardsTechnology([], 'Vue')).toBe(false)
     })
-  })
 
-  describe('[pin] findConstraints()', () => {
-    it('should return both enforced and subject constraints', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (team:Team { name: $team })
-        CREATE (enforcer:Team { name: $enforcer })
-        CREATE (p1:VersionConstraint { name: $p1, ruleType: 'version_range', severity: 'warning', scope: 'team', status: 'active' })
-        CREATE (p2:VersionConstraint { name: $p2, ruleType: 'version_range', severity: 'error', scope: 'team', status: 'active' })
-        CREATE (team)-[:ENFORCES]->(p1)
-        CREATE (team)-[:SUBJECT_TO]->(p2)
-        CREATE (enforcer)-[:ENFORCES]->(p2)
-      `, { team: `${PREFIX}policy-team`, enforcer: `${PREFIX}enforcer`, p1: `${PREFIX}policy-1`, p2: `${PREFIX}policy-2` })
-
-      const result = await repo.findConstraints(`${PREFIX}policy-team`)
-
-      expect(result.enforcedCount).toBe(1)
-      expect(result.subjectToCount).toBe(1)
-      expect(result.subjectTo[0]?.enforcedBy).toBe(`${PREFIX}enforcer`)
+    it('counts owned systems', async () => {
+      expect(await repo.countOwnedSystems('Owner')).toBe(1)
+      expect(await repo.countOwnedSystems('Other')).toBe(0)
     })
-  })
 
-  describe('[pin] findUsage()', () => {
-    it('should derive compliance summary from usage and active org policy', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (team:Team { name: $team })
-        CREATE (t1:Technology { name: $t1, type: 'library', domain: 'app' })
-        CREATE (t2:Technology { name: $t2, type: 'library', domain: 'app' })
-        CREATE (team)-[:USES { systemCount: 3 }]->(t1)
-        CREATE (team)-[:USES { systemCount: 1 }]->(t2)
-        MERGE (o:Organization { name: 'default' })
-        CREATE (o)-[:SETS]->(:TechnologyPolicy { id: $policyId, status: 'active', time: 'tolerate' })-[:GOVERNS]->(t1)
-      `, {
-        team: `${PREFIX}usage-team`,
-        t1: `${PREFIX}tech-approved`,
-        t2: `${PREFIX}tech-unapproved`,
-        policyId: `${PREFIX}usage-policy`
+    it('reports only unassigned systems and technologies as gaps', async () => {
+      expect(await repo.findStewardshipGaps()).toEqual({
+        unstewardedTechnologies: 1, sampleTechnologies: ['Loose'], unownedSystems: 1, sampleSystems: ['Orphan']
       })
-
-      const result = await repo.findUsage(`${PREFIX}usage-team`)
-
-      expect(result.summary.totalTechnologies).toBe(2)
-      expect(result.summary.compliant).toBe(1)
-      expect(result.summary.unapproved).toBe(1)
     })
   })
 
-  describe('[contract] checkApproval()', () => {
-    // Per ADR-0008: with no active org TechnologyPolicy, effective TIME is
-    // 'unclassified' — a distinct state from an explicit 'eliminate' policy.
-    // Both are compliance violations, but they are not collapsed into the
-    // same value.
-    it('should return unclassified when no active org policy exists', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Team { name: $team })
-        CREATE (:Technology { name: $tech, type: 'library' })
-      `, { team: `${PREFIX}default-team`, tech: `${PREFIX}default-tech` })
-
-      const result = await repo.checkApproval(`${PREFIX}default-team`, `${PREFIX}default-tech`)
-
-      expect(result).not.toBeNull()
-      expect(result!.approval.level).toBe('unclassified')
-      expect(result!.approval.time).toBe('unclassified')
+  describe('[contract] checkApproval() (ADR-0008)', () => {
+    beforeEach(async () => {
+      if (!ctx.available) return
+      await add.team('Web')
+      await add.technology('Vue')
     })
 
-    it('should distinguish an explicit eliminate policy from no policy at all', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Team { name: $team })
-        CREATE (tech:Technology { name: $tech, type: 'library' })
-        MERGE (o:Organization { name: 'default' })
-        CREATE (o)-[:SETS]->(:TechnologyPolicy { id: $policyId, status: 'active', time: 'eliminate' })-[:GOVERNS]->(tech)
-      `, { team: `${PREFIX}elim-team`, tech: `${PREFIX}elim-tech`, policyId: `${PREFIX}elim-policy` })
+    it('is unclassified without a policy, which differs from eliminate', async () => {
+      expect((await repo.checkApproval('Web', 'Vue'))!.approval).toMatchObject({ level: 'unclassified', time: 'unclassified', policyId: null })
+      const policyId = await add.policy('Vue', 'eliminate', { rationale: 'old' })
+      expect(await repo.checkApproval('Web', 'Vue')).toMatchObject({
+        team: 'Web', technology: 'Vue', approval: { level: 'policy', time: 'eliminate', notes: 'old', policyId, exceptionId: null }
+      })
+      expect(await repo.checkApproval('Web', 'Nope')).toBeNull()
+    })
 
-      const result = await repo.checkApproval(`${PREFIX}elim-team`, `${PREFIX}elim-tech`)
+    it('applies an exception for this team in its environment', async () => {
+      const policyId = await add.policy('Vue', 'eliminate')
+      await ctx.db.insert(policyExceptions).values({
+        policyId, time: 'tolerate', scope: 'team', scopeName: 'Web', environment: 'prod', reason: 'r', approver: 'a', expiresAt: new Date(Date.now() + 60_000)
+      })
+      const time = async (team: string, environment?: string) => (await repo.checkApproval(team, 'Vue', environment))!.approval.time
 
-      expect(result).not.toBeNull()
-      expect(result!.approval.level).toBe('policy')
-      expect(result!.approval.time).toBe('eliminate')
+      await add.team('Data')
+      expect(await time('Web', 'prod')).toBe('tolerate')
+      expect(await time('Web')).toBe('tolerate')
+      expect(await time('Web', 'dev')).toBe('eliminate')
+      expect(await time('Data', 'prod')).toBe('eliminate')
     })
   })
 
-  describe('[pin] ownsSystem()', () => {
-    it('should return true when one of the teams owns the system', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Team { name: $team })
-        CREATE (s:System { name: $sys })
-        CREATE (t)-[:OWNS]->(s)
-      `, { team: `${PREFIX}own-team`, sys: `${PREFIX}own-sys` })
-
-      const result = await repo.ownsSystem([`${PREFIX}own-team`], `${PREFIX}own-sys`)
-      expect(result).toBe(true)
+  describe('[pin] what a team uses', () => {
+    beforeEach(async () => {
+      if (!ctx.available) return
+      await add.team('Web')
+      await add.system('Blog', 'Web')
+      await add.system('Shop', 'Web')
+      for (const [name, time] of [['Good', 'invest'], ['Moving', 'migrate'], ['New', null], ['Old', 'eliminate']] as const) {
+        await add.technology(name, name === 'Old' ? 'Web' : undefined)
+        await add.component(name.toLowerCase(), { technology: name, usedBy: { Shop: {}, ...(name === 'Good' && { Blog: {} }) } })
+        if (time) await add.policy(name, time)
+      }
+      await new SBOMRepository(ctx.db).upsertTeamUsesTechnology('Shop')
     })
 
-    it('should return false when none of the teams own the system', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Team { name: $team })
-        CREATE (s:System { name: $sys })
-      `, { team: `${PREFIX}no-own-team`, sys: `${PREFIX}no-own-sys` })
+    it('classifies used technologies, and treats waived ones as compliant', async () => {
+      const { usage, summary } = await repo.findUsage('Web')
+      expect(usage.map(row => [row.technology, row.systemCount, row.approvalStatus, row.complianceStatus])).toEqual([
+        ['Good', 2, 'invest', 'compliant'], ['Moving', 1, 'migrate', 'migration-needed'], ['New', 1, null, 'unapproved'], ['Old', 1, 'eliminate', 'violation']
+      ])
+      expect(summary).toEqual({ totalTechnologies: 4, compliant: 1, unapproved: 1, violations: 1, migrationNeeded: 1 })
 
-      const result = await repo.ownsSystem([`${PREFIX}no-own-team`], `${PREFIX}no-own-sys`)
-      expect(result).toBe(false)
-    })
-  })
-
-  describe('[pin] stewardsTechnology()', () => {
-    it('should return true when one of the teams stewards the technology', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Team { name: $team })
-        CREATE (tech:Technology { name: $tech })
-        CREATE (t)-[:STEWARDED_BY]->(tech)
-      `, { team: `${PREFIX}stew-team`, tech: `${PREFIX}stew-tech` })
-
-      const result = await repo.stewardsTechnology([`${PREFIX}stew-team`], `${PREFIX}stew-tech`)
-      expect(result).toBe(true)
+      const key = { teamName: 'Web', technologyName: 'Old' }
+      await new ViolationRepository(ctx.db).reconcileComplianceViolations([key], new Date().toISOString())
+      await new WaiverRepository(ctx.db).create('compliance', key, { reason: 'r', createdBy: 'u', expiresAt: new Date(Date.now() + 60_000).toISOString() })
+      expect((await repo.findUsage('Web')).summary).toMatchObject({ compliant: 2, violations: 0 })
     })
 
-    it('should return false when none of the teams steward the technology', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Team { name: $team })
-        CREATE (tech:Technology { name: $tech })
-      `, { team: `${PREFIX}no-stew-team`, tech: `${PREFIX}no-stew-tech` })
+    it('shows the team with its members, systems and technologies', async () => {
+      await ctx.db.insert(users).values(['ada', 'bob'].map(name => ({ id: name, name, email: `${name}@example.com`, provider: 'github' })))
+      const [team] = await ctx.db.select().from(teams)
+      await ctx.db.insert(teamMembers).values(['ada', 'bob'].map(userId => ({ userId, teamId: team!.id })))
+      await ctx.db.insert(teamManagers).values({ userId: 'ada', teamId: team!.id })
 
-      const result = await repo.stewardsTechnology([`${PREFIX}no-stew-team`], `${PREFIX}no-stew-tech`)
-      expect(result).toBe(false)
-    })
-  })
-
-  describe('[pin] findStewardshipGaps()', () => {
-    // Counts are portfolio-wide (no test_ prefix filter on the query itself),
-    // so assertions use before/after deltas rather than absolute values.
-
-    it('counts a newly created unstewarded Technology', async () => {
-      if (!ctx.neo4jAvailable) return
-      const before = await repo.findStewardshipGaps()
-
-      await seed(ctx.driver, `CREATE (:Technology { name: $tech })`, { tech: `${PREFIX}orphan-tech` })
-
-      const after = await repo.findStewardshipGaps()
-      expect(after.unstewardedTechnologies).toBe(before.unstewardedTechnologies + 1)
+      expect(await repo.findByName('Web')).toEqual({
+        name: 'Web', email: null, responsibilityArea: null, technologyCount: 1, systemCount: 2, usedTechnologyCount: 4, memberCount: 2,
+        members: [{ name: 'ada', email: 'ada@example.com', role: 'Manager' }, { name: 'bob', email: 'bob@example.com', role: 'Member' }],
+        systems: ['Blog', 'Shop'].map(name => ({ name, businessCriticality: null, environment: null })),
+        technologies: [{ name: 'Old', type: null, timeCategory: 'eliminate', relationship: 'Steward' }]
+      })
+      expect(await repo.findByName('Nope')).toBeNull()
     })
 
-    it('does not count a Technology that has a steward', async () => {
-      if (!ctx.neo4jAvailable) return
-      const before = await repo.findStewardshipGaps()
+    it('reports the latest scan of each system, and components with a disallowed licence', async () => {
+      const [shop] = await ctx.db.select().from(systems).orderBy(systems.name).offset(1)
+      for (const day of ['2026-01-01', '2026-01-02']) {
+        const [repository] = await ctx.db.insert(repositories).values({ url: day, name: day, lastSbomScanAt: new Date(day) }).returning()
+        await ctx.db.insert(systemRepositories).values({ systemId: shop!.id, repositoryId: repository!.id })
+      }
+      await add.license('GPL', await add.component('gpl', { usedBy: { Shop: {}, Blog: {} } }))
+      await add.license('MIT', await add.component('mit', { usedBy: { Shop: {} } }), { allowed: true })
 
-      await seed(ctx.driver, `
-        CREATE (t:Team { name: $team })
-        CREATE (tech:Technology { name: $tech })
-        CREATE (t)-[:STEWARDED_BY]->(tech)
-      `, { team: `${PREFIX}gap-steward-team`, tech: `${PREFIX}stewarded-tech` })
-
-      const after = await repo.findStewardshipGaps()
-      expect(after.unstewardedTechnologies).toBe(before.unstewardedTechnologies)
+      expect(await repo.getScorecardRaw('Web')).toEqual({
+        systemScans: [{ system: 'Blog', lastSbomScanAt: null }, { system: 'Shop', lastSbomScanAt: '2026-01-02T00:00:00.000Z' }],
+        licenseViolationCount: 1
+      })
     })
 
-    it('counts a newly created unowned System', async () => {
-      if (!ctx.neo4jAvailable) return
-      const before = await repo.findStewardshipGaps()
+    it('lists the constraints the team is subject to', async () => {
+      const [team] = await ctx.db.select().from(teams)
+      const [constraint] = await ctx.db.insert(versionConstraints).values({ name: 'c', severity: 'error', scope: 'organization', status: 'active' }).returning()
+      await ctx.db.insert(versionConstraintTeams).values({ constraintId: constraint!.id, teamId: team!.id })
 
-      await seed(ctx.driver, `CREATE (:System { name: $system })`, { system: `${PREFIX}orphan-system` })
-
-      const after = await repo.findStewardshipGaps()
-      expect(after.unownedSystems).toBe(before.unownedSystems + 1)
-    })
-
-    it('does not count a System that has an owner', async () => {
-      if (!ctx.neo4jAvailable) return
-      const before = await repo.findStewardshipGaps()
-
-      await seed(ctx.driver, `
-        CREATE (t:Team { name: $team })
-        CREATE (s:System { name: $system })
-        CREATE (t)-[:OWNS]->(s)
-      `, { team: `${PREFIX}gap-owner-team`, system: `${PREFIX}owned-system` })
-
-      const after = await repo.findStewardshipGaps()
-      expect(after.unownedSystems).toBe(before.unownedSystems)
+      expect(await repo.findConstraints('Web')).toMatchObject({
+        enforced: [], enforcedCount: 0, subjectToCount: 1, subjectTo: [{ name: 'c', severity: 'error', governedTechnologies: [] }]
+      })
     })
   })
 })

@@ -13,7 +13,7 @@ The `seed:github` command clones GitHub repositories, generates Software Bill of
 Ensure your database is migrated and seeded with base data:
 
 ```bash
-npm run migrate:up
+npm run db:migrate
 npm run seed
 ```
 
@@ -171,7 +171,7 @@ See [cdxgen documentation](https://github.com/CycloneDX/cdxgen#supported-languag
 
 ```bash
 # 1. Setup database
-npm run migrate:up
+npm run db:migrate
 npm run seed
 
 # 2. Create API token via UI (/users) or API, then copy to .env as SEED_API_TOKEN
@@ -301,7 +301,7 @@ jobs:
         with:
           node-version: '20'
       - run: npm ci
-      - run: npm run migrate:up
+      - run: npm run db:migrate
       - run: npm run seed
       # Generate API token via UI or API before first run, store as SEED_API_TOKEN secret
       - run: npm run seed:github

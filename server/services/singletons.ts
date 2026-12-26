@@ -7,7 +7,7 @@
  *
  * This file is intentionally separate from the individual service modules
  * so that test files can auto-mock a service class without triggering the
- * instantiation of its singleton (which would require a live Neo4j driver).
+ * instantiation of its singleton (which would require a database connection).
  */
 
 import { TechnologyService } from './technology.service'

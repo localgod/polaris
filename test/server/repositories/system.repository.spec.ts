@@ -1,327 +1,205 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { eq } from 'drizzle-orm'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { auditLogs, components, repositories } from '../../../server/database/schema'
 import { SystemRepository } from '../../../server/repositories/system.repository'
-import { getTestContext, cleanupTestData, seed, type TestContext } from '../../fixtures/neo4j-test-helper'
-import type { Session } from 'neo4j-driver'
+import { HealthRefreshRepository } from '../../../server/repositories/health-refresh.repository'
+import { WaiverRepository } from '../../../server/repositories/waiver.repository'
+import { factories } from '../../fixtures/pg-factories'
+import { getPgTestContext, truncateAll, type PgTestContext } from '../../fixtures/pg-test-helper'
 
-const PREFIX = 'test_system_repo_'
-let ctx: TestContext
+let ctx: PgTestContext
 let repo: SystemRepository
-let session: Session
+const add = factories(() => ctx.db)
 
-beforeAll(async () => { ctx = await getTestContext() })
-afterAll(async () => { if (ctx.neo4jAvailable) await cleanupTestData(ctx.driver, { prefix: PREFIX }) })
-
-beforeEach(async () => {
-  if (!ctx.neo4jAvailable) return
-  await cleanupTestData(ctx.driver, { prefix: PREFIX })
-  repo = new SystemRepository(ctx.driver)
-  session = ctx.driver.session()
+beforeAll(async () => {
+  ctx = await getPgTestContext()
+  repo = new SystemRepository(ctx.db)
+})
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-afterEach(async () => { if (session) await session.close() })
+const create = (name: string, values: Partial<Parameters<SystemRepository['create']>[0]> = {}) => repo.create({
+  name, domain: 'Sales', ownerTeam: 'Web', businessCriticality: 'high', environment: 'prod', repositories: [], userId: 'u', ...values
+})
+const componentNames = async () => (await ctx.db.select().from(components).orderBy(components.name)).map(row => row.name)
+
+beforeEach(async () => {
+  if (!ctx.available) return
+  await add.team('Web')
+})
 
 describe('SystemRepository', () => {
-  describe('[pin] findAll()', () => {
-    it('should return systems with required properties', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:System {
-          name: $name, domain: 'Platform', ownerTeam: 'Platform Team',
-          businessCriticality: 'high', environment: 'prod'
-        })
-      `, { name: `${PREFIX}polaris-api` })
-
-      const { data } = await repo.findAll()
-      const sys = data.find(s => s.name === `${PREFIX}polaris-api`)
-
-      expect(sys).toBeDefined()
-      expect(sys!).toHaveProperty('name')
-      expect(sys!).toHaveProperty('domain')
-      expect(sys!).toHaveProperty('businessCriticality')
-      expect(sys!).toHaveProperty('componentCount')
-      expect(sys!).toHaveProperty('repositoryCount')
-    })
-
-    it('should return multiple systems', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:System { name: $n1, domain: 'Test', businessCriticality: 'low' })
-        CREATE (:System { name: $n2, domain: 'Test', businessCriticality: 'critical' })
-        CREATE (:System { name: $n3, domain: 'Test', businessCriticality: 'high' })
-      `, { n1: `${PREFIX}low`, n2: `${PREFIX}critical`, n3: `${PREFIX}high` })
-
-      const { data } = await repo.findAll()
-      const test = data.filter(s => s.name.startsWith(PREFIX))
-
-      expect(test.length).toBe(3)
-    })
-
-    it('should count only direct components', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (s:System { name: $system, domain: 'Platform', businessCriticality: 'medium' })
-        CREATE (direct:Component { name: $direct, version: '1.0.0' })
-        CREATE (transitive:Component { name: $transitive, version: '2.0.0' })
-        CREATE (s)-[:USES { isDirect: true }]->(direct)
-        CREATE (s)-[:USES { isDirect: false }]->(transitive)
-      `, {
-        system: `${PREFIX}direct-count`,
-        direct: `${PREFIX}direct-component`,
-        transitive: `${PREFIX}transitive-component`
-      })
-
-      const { data } = await repo.findAll()
-      const sys = data.find(s => s.name === `${PREFIX}direct-count`)
-
-      expect(sys).toBeDefined()
-      expect(sys!.componentCount).toBe(1)
-    })
-  })
-
-  describe('[pin] findByName()', () => {
-    it('should return null for non-existent system', async () => {
-      if (!ctx.neo4jAvailable) return
-      expect(await repo.findByName(`${PREFIX}nonexistent`)).toBeNull()
-    })
-
-    it('should return system with team and counts', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        MERGE (team:Team { name: $team })
-        CREATE (s:System { name: $name, domain: 'Platform', businessCriticality: 'medium', environment: 'dev' })
-        CREATE (team)-[:OWNS]->(s)
-        CREATE (c1:Component { name: $c1, version: '1.0.0' })
-        CREATE (c2:Component { name: $c2, version: '2.0.0' })
-        MERGE (r:Repository { url: $url }) ON CREATE SET r.name = 'repo'
-        CREATE (s)-[:USES { isDirect: true }]->(c1)
-        CREATE (s)-[:USES { isDirect: false }]->(c2)
-        CREATE (s)-[:HAS_SOURCE_IN]->(r)
-      `, {
-        name: `${PREFIX}test-system`, team: `${PREFIX}Platform Team`,
-        c1: `${PREFIX}comp1`, c2: `${PREFIX}comp2`,
-        url: `https://github.com/test/${PREFIX}repo`
-      })
-
-      const sys = await repo.findByName(`${PREFIX}test-system`)
-
-      expect(sys).not.toBeNull()
-      expect(sys!.name).toBe(`${PREFIX}test-system`)
-      expect(sys!.ownerTeam).toBe(`${PREFIX}Platform Team`)
-      expect(sys!.componentCount).toBe(1)
-      expect(sys!.repositoryCount).toBe(1)
-    })
-  })
-
-  describe('[pin] exists()', () => {
-    it('should return false for non-existent system', async () => {
-      if (!ctx.neo4jAvailable) return
-      expect(await repo.exists(`${PREFIX}nonexistent`)).toBe(false)
-    })
-
-    it('should return true for existing system', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `CREATE (:System { name: $name, domain: 'Test' })`, { name: `${PREFIX}exists` })
-
-      expect(await repo.exists(`${PREFIX}exists`)).toBe(true)
-    })
-  })
-
-  describe('[pin] create()', () => {
-    it('should create a system and return its name', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `MERGE (:Team { name: $t })`, { t: `${PREFIX}Platform Team` })
-      const name = await repo.create({
-        name: `${PREFIX}new-system`, domain: 'Platform',
-        ownerTeam: `${PREFIX}Platform Team`, businessCriticality: 'high',
-        environment: 'prod', repositories: [], userId: 'test-user'
-      })
-
-      expect(name).toBe(`${PREFIX}new-system`)
-      expect(await repo.exists(`${PREFIX}new-system`)).toBe(true)
-    })
-
-    it('should create system with all properties', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `MERGE (:Team { name: $t })`, { t: `${PREFIX}Customer Team` })
-
-      await repo.create({
-        name: `${PREFIX}full`, domain: 'Customer',
-        ownerTeam: `${PREFIX}Customer Team`, businessCriticality: 'critical',
-        environment: 'staging', repositories: [], userId: 'test-user'
-      })
-
-      const sys = await repo.findByName(`${PREFIX}full`)
-
-      expect(sys).not.toBeNull()
-      expect(sys!.domain).toBe('Customer')
-      expect(sys!.ownerTeam).toBe(`${PREFIX}Customer Team`)
-      expect(sys!.businessCriticality).toBe('critical')
-    })
-  })
-
   describe('[contract] delete()', () => {
-    it('should delete an existing system', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `CREATE (:System { name: $name, domain: 'Test' })`, { name: `${PREFIX}to-delete` })
+    it('deletes components only this system used, but keeps shared and claimed ones (ADR-0004)', async () => {
+      await add.system('Shop')
+      await add.system('Blog')
+      await add.technology('Vue')
+      await add.component('own', { usedBy: { Shop: {} } })
+      await add.component('shared', { usedBy: { Shop: {}, Blog: {} } })
+      await add.component('claimed', { technology: 'Vue', usedBy: { Shop: {} } })
+      await add.component('unrelated')
 
-      expect(await repo.exists(`${PREFIX}to-delete`)).toBe(true)
-      await repo.delete(`${PREFIX}to-delete`, 'test-user', {})
-      expect(await repo.exists(`${PREFIX}to-delete`)).toBe(false)
+      await repo.delete('Shop', 'u', {})
+
+      expect(await repo.exists('Shop')).toBe(false)
+      expect(await componentNames()).toEqual(['claimed', 'shared', 'unrelated'])
+      expect(await ctx.db.select().from(auditLogs)).toMatchObject([{ operation: 'DELETE', entityType: 'System', entityId: 'Shop' }])
     })
 
-    it('should delete components that are only used by the deleted system', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (s:System { name: $sys, domain: 'Test' })
-        CREATE (c:Component { name: $comp, version: '1.0.0', purl: $purl })
-        CREATE (s)-[:USES]->(c)
-      `, { sys: `${PREFIX}sys-rels`, comp: `${PREFIX}comp`, purl: `pkg:npm/${PREFIX}comp@1.0.0` })
-
-      await repo.delete(`${PREFIX}sys-rels`, 'test-user', {})
-
-      const result = await session.run(
-        `MATCH (c:Component { name: $comp }) RETURN c`,
-        { comp: `${PREFIX}comp` }
-      )
-      expect(result.records.length).toBe(0)
-    })
-
-    it('should keep components that are still used by another system', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (s1:System { name: $sys1, domain: 'Test' })
-        CREATE (s2:System { name: $sys2, domain: 'Test' })
-        CREATE (c:Component { name: $comp, version: '1.0.0', purl: $purl })
-        CREATE (s1)-[:USES]->(c)
-        CREATE (s2)-[:USES]->(c)
-      `, {
-        sys1: `${PREFIX}sys-shared-1`,
-        sys2: `${PREFIX}sys-shared-2`,
-        comp: `${PREFIX}shared-comp`,
-        purl: `pkg:npm/${PREFIX}shared-comp@1.0.0`
-      })
-
-      await repo.delete(`${PREFIX}sys-shared-1`, 'test-user', {})
-
-      const result = await session.run(
-        `MATCH (c:Component { name: $comp }) RETURN c`,
-        { comp: `${PREFIX}shared-comp` }
-      )
-      expect(result.records.length).toBe(1)
-    })
-  })
-
-  describe('[pin] getCurrentState() / getCurrentStateFull()', () => {
-    it('should return null for a non-existent system', async () => {
-      if (!ctx.neo4jAvailable) return
-      expect(await repo.getCurrentState(`${PREFIX}nonexistent`)).toBeNull()
-      expect(await repo.getCurrentStateFull(`${PREFIX}nonexistent`)).toBeNull()
-    })
-
-    it('should return current mutable properties', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        MERGE (team:Team { name: $team })
-        CREATE (s:System { name: $name, domain: 'Platform', businessCriticality: 'medium', environment: 'dev', description: 'orig' })
-        CREATE (team)-[:OWNS]->(s)
-      `, { name: `${PREFIX}state`, team: `${PREFIX}Owner Team` })
-
-      const props = await repo.getCurrentState(`${PREFIX}state`)
-      expect(props).toMatchObject({ domain: 'Platform', businessCriticality: 'medium', environment: 'dev', description: 'orig' })
-
-      const fullProps = await repo.getCurrentStateFull(`${PREFIX}state`)
-      expect(fullProps).toMatchObject({ domain: 'Platform', businessCriticality: 'medium', environment: 'dev', ownerTeam: `${PREFIX}Owner Team` })
+    it('does nothing for an unknown system', async () => {
+      await repo.delete('Nope', 'u', {})
+      expect(await ctx.db.$count(auditLogs)).toBe(0)
     })
   })
 
   describe('[contract] updatePatch()', () => {
-    it('should apply only the given SET clauses and write an audit entry', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `CREATE (:System { name: $name, domain: 'Platform', businessCriticality: 'medium', environment: 'dev' })`, { name: `${PREFIX}patch-me` })
+    const patch = (name: string, values: Record<string, unknown>) =>
+      repo.updatePatch(name, [], { ...values, changedFields: Object.keys(values), changes: '{"x":{"before":1,"after":2}}', userId: 'u' })
 
-      const result = await repo.updatePatch(
-        `${PREFIX}patch-me`,
-        ['s.environment = $environment'],
-        { environment: 'prod', userId: 'test-user', realUserId: null, changes: '{}', changedFields: ['environment'] }
-      ) as { environment: string; businessCriticality: string }
-
-      expect(result.environment).toBe('prod')
-      expect(result.businessCriticality).toBe('medium')
-
-      const auditResult = await session.run(
-        `MATCH (a:AuditLog)-[:AUDITS]->(s:System { name: $name }) RETURN a.operation as operation`,
-        { name: `${PREFIX}patch-me` }
-      )
-      expect(auditResult.records.map(r => r.get('operation'))).toContain('UPDATE')
+    it('changes only the given fields, and audits it', async () => {
+      await create('Shop')
+      expect(await patch('Shop', { environment: 'dev' })).toEqual({
+        name: 'Shop', domain: 'Sales', businessCriticality: 'high', environment: 'dev', description: null, ownerTeam: 'Web'
+      })
+      expect(await ctx.db.select().from(auditLogs).where(eq(auditLogs.operation, 'UPDATE')))
+        .toMatchObject([{ changedFields: ['environment'], changes: { x: { after: 2 } } }])
     })
 
-    it('should return null for a non-existent system', async () => {
-      if (!ctx.neo4jAvailable) return
-      const result = await repo.updatePatch(
-        `${PREFIX}nonexistent`,
-        ['s.environment = $environment'],
-        { environment: 'prod', userId: 'test-user', realUserId: null, changes: '{}', changedFields: ['environment'] }
-      )
-      expect(result).toBeNull()
+    it('returns null for an unknown system, and refuses other fields', async () => {
+      expect(await patch('Nope', { environment: 'dev' })).toBeNull()
+      await expect(patch('Shop', { name: 'x' })).rejects.toThrow('name')
     })
   })
 
   describe('[contract] updatePut()', () => {
-    it('should replace all fields, reassign owner team, and write an audit entry', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        MERGE (oldTeam:Team { name: $oldTeam })
-        MERGE (newTeam:Team { name: $newTeam })
-        CREATE (s:System { name: $name, domain: 'Old', businessCriticality: 'low', environment: 'dev' })
-        CREATE (oldTeam)-[:OWNS]->(s)
-      `, { name: `${PREFIX}put-me`, oldTeam: `${PREFIX}Old Team`, newTeam: `${PREFIX}New Team` })
-
-      const result = await repo.updatePut({
-        name: `${PREFIX}put-me`,
-        domain: 'New',
-        ownerTeam: `${PREFIX}New Team`,
-        businessCriticality: 'critical',
-        environment: 'prod',
-        description: 'replaced',
-        userId: 'test-user',
-        realUserId: null,
-        changes: '{}'
-      }) as { domain: string; ownerTeam: string; businessCriticality: string; environment: string }
-
-      expect(result.domain).toBe('New')
-      expect(result.ownerTeam).toBe(`${PREFIX}New Team`)
-      expect(result.businessCriticality).toBe('critical')
-      expect(result.environment).toBe('prod')
-
-      const oldOwnsResult = await session.run(
-        `MATCH (:Team { name: $oldTeam })-[:OWNS]->(:System { name: $name }) RETURN count(*) as c`,
-        { oldTeam: `${PREFIX}Old Team`, name: `${PREFIX}put-me` }
-      )
-      expect(oldOwnsResult.records[0]!.get('c').toNumber()).toBe(0)
-
-      const auditResult = await session.run(
-        `MATCH (a:AuditLog)-[:AUDITS]->(s:System { name: $name }) RETURN a.operation as operation`,
-        { name: `${PREFIX}put-me` }
-      )
-      expect(auditResult.records.map(r => r.get('operation'))).toContain('UPDATE')
+    const put = (name: string, ownerTeam = 'Data') => repo.updatePut({
+      name, ownerTeam, domain: 'New', businessCriticality: 'low', environment: 'dev', description: 'd', userId: 'u', changes: '{}'
     })
 
-    it('should return null for a non-existent system', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `MERGE (:Team { name: $t })`, { t: `${PREFIX}Some Team` })
-      const result = await repo.updatePut({
-        name: `${PREFIX}nonexistent`,
-        domain: 'New',
-        ownerTeam: `${PREFIX}Some Team`,
-        businessCriticality: 'critical',
-        environment: 'prod',
-        description: null,
-        userId: 'test-user',
-        realUserId: null,
-        changes: '{}'
+    it('replaces every field and the owner, and audits it', async () => {
+      await add.team('Data')
+      await create('Shop')
+      expect(await put('Shop')).toEqual({
+        name: 'Shop', domain: 'New', businessCriticality: 'low', environment: 'dev', description: 'd', ownerTeam: 'Data'
       })
-      expect(result).toBeNull()
+      expect(await ctx.db.$count(auditLogs, eq(auditLogs.operation, 'UPDATE'))).toBe(1)
+    })
+
+    it('returns null for an unknown system or team', async () => {
+      await create('Shop')
+      expect(await put('Nope', 'Web')).toBeNull()
+      expect(await put('Shop', 'Nope')).toBeNull()
     })
   })
 
+  describe('[pin] create() and repositories', () => {
+    it('links repositories, reusing one that exists', async () => {
+      await create('Shop', { repositories: [{ url: 'https://g/a', name: 'a' }] })
+      await create('Blog', { repositories: [{ url: 'https://g/a', name: 'renamed' }] })
+      await repo.addRepository('Shop', 'https://g/b', 'b', 'u')
+      await repo.addRepository('Shop', 'https://g/b', 'ignored', 'u')
+
+      expect((await repo.getRepositories('Shop')).map(row => row.name)).toEqual(['b', 'renamed'])
+      expect(await repo.findByRepositoryUrl('https://g/b')).toEqual({ name: 'Shop' })
+      expect(await repo.findByRepositoryUrl('https://g/x')).toBeNull()
+      await expect(repo.addRepository('Nope', 'https://g/c', 'c', 'u')).rejects.toThrow()
+      expect(await ctx.db.$count(repositories)).toBe(2)
+    })
+
+    it('needs an existing team', async () => {
+      await expect(create('Shop', { ownerTeam: 'Nope' })).rejects.toThrow()
+      expect(await repo.exists('Shop')).toBe(false)
+    })
+  })
+
+  describe('[pin] reads', () => {
+    it('lists systems with counts of direct components and repositories', async () => {
+      await create('Shop', { repositories: [{ url: 'https://g/a', name: 'a' }] })
+      await create('Blog', { businessCriticality: 'medium' })
+      await add.component('a', { usedBy: { Shop: {} } })
+      await add.component('b', { usedBy: { Shop: { isDirect: false } } })
+      await ctx.db.update(repositories).set({ lastSbomScanAt: new Date('2026-01-01') })
+
+      const { data, total } = await repo.findAll()
+      expect(total).toBe(2)
+      expect(data).toMatchObject([{ name: 'Blog' }, { name: 'Shop', ownerTeam: 'Web', componentCount: 1, repositoryCount: 1 }])
+      expect((await repo.findAll({ sortBy: 'componentCount', sortOrder: 'desc' }, 1, 0, 'o')).data.map(row => row.name)).toEqual(['Shop'])
+      expect(await repo.findByName('Shop')).toMatchObject({ componentCount: 1, description: null, lastSbomScanAt: '2026-01-01T00:00:00.000Z' })
+      expect(await repo.findByName('Nope')).toBeNull()
+      expect(await repo.getCurrentState('Shop')).toEqual({ description: null, domain: 'Sales', businessCriticality: 'high', environment: 'prod' })
+      expect(await repo.getCurrentStateFull('Shop')).toMatchObject({ ownerTeam: 'Web' })
+      expect(await repo.getCurrentState('Nope')).toBeNull()
+    })
+
+    it('graphs components with dependencies inside the same system only', async () => {
+      await create('Shop')
+      await add.technology('Vue')
+      const a = await add.component('a', { technology: 'Vue', usedBy: { Shop: { scope: 'runtime' } } })
+      const b = await add.component('b', { usedBy: { Shop: { isDirect: false } } })
+      await add.dependsOn(a, b, await add.component('elsewhere'))
+      await add.license('MIT', a)
+
+      expect(await repo.getGraph('Shop')).toMatchObject([
+        { name: 'a', scope: 'runtime', technologyName: 'Vue', direct: true, dependsOnPurls: ['pkg:npm/b@1.0.0'], licenses: [{ id: 'MIT', allowed: null }] },
+        { name: 'b', technologyName: null, direct: false, dependsOnPurls: [], licenses: [] }
+      ])
+      expect(await repo.getGraph('Nope')).toBeNull()
+      await create('Empty')
+      expect(await repo.getGraph('Empty')).toEqual([])
+    })
+  })
+
+  describe('[pin] getIssues() and getScorecardRaw()', () => {
+    const waive = async (type: 'license', key: { systemName: string; componentPurl: string; licenseId: string }) =>
+      await new WaiverRepository(ctx.db).create(type, key, { reason: 'r', createdBy: 'u', expiresAt: new Date(Date.now() + 60_000).toISOString() })
+
+    beforeEach(async () => {
+      if (!ctx.available) return
+      await create('Shop')
+      await add.component('fine', { usedBy: { Shop: {} } })
+      await add.component('stale', { usedBy: { Shop: { isDirect: false } } })
+      const licensed = await add.component('licensed', { usedBy: { Shop: {} } })
+      await add.license('GPL', licensed, { category: 'copyleft' })
+      await add.component('vulnerable', { usedBy: { Shop: {} } })
+      const health = new HealthRefreshRepository(ctx.db)
+      await health.upsertHealthSnapshot({ componentPurl: 'pkg:npm/stale@1.0.0', componentName: 'stale', values: { maintenanceStatus: 'stale' } })
+      await health.upsertHealthSnapshot({
+        componentPurl: 'pkg:npm/vulnerable@1.0.0', componentName: 'vulnerable', values: { eolStatus: 'active' },
+        advisories: [{
+          id: 'X', aliases: [], summary: 's', cvssVector: null, cvssScore: 5, advisoryUrl: 'https://osv.dev', publishedAt: '2026-01-01T00:00:00Z', modifiedAt: null, source: 'OSV.dev'
+        }]
+      })
+    })
+
+    it('lists components with a problem, leaving out waived licences', async () => {
+      const issues = await repo.getIssues('Shop')
+      expect(issues).toMatchObject([
+        { componentName: 'vulnerable', advisories: [{ id: 'X', cvssScore: 5, publishedAt: '2026-01-01T00:00:00.000Z' }], disallowedLicenses: [] },
+        { componentName: 'licensed', disallowedLicenses: [{ id: 'GPL', category: 'copyleft' }] },
+        { componentName: 'stale', isDirect: false, maintenanceStatus: 'stale' }
+      ])
+
+      await waive('license', { systemName: 'Shop', componentPurl: 'pkg:npm/licensed@1.0.0', licenseId: 'GPL' })
+      expect((await repo.getIssues('Shop')).map(issue => issue.componentName)).toEqual(['vulnerable', 'stale'])
+    })
+
+    it('counts direct technologies and licences for the scorecard', async () => {
+      for (const [name, time] of [['New', null], ['Old', 'eliminate'], ['Good', 'invest']] as const) {
+        await add.technology(name)
+        await add.component(name.toLowerCase(), { technology: name, usedBy: { Shop: {} } })
+        if (time) await add.policy(name, time)
+      }
+      await add.technology('Indirect')
+      await add.component('indirect', { technology: 'Indirect', usedBy: { Shop: { isDirect: false } } })
+
+      expect(await repo.getScorecardRaw('Shop')).toEqual({
+        lastSbomScanAt: null, usedTechnologyCount: 3, unclassifiedCount: 1, eliminateCount: 1, licenseViolationCount: 1
+      })
+      await waive('license', { systemName: 'Shop', componentPurl: 'pkg:npm/licensed@1.0.0', licenseId: 'GPL' })
+      expect(await repo.getScorecardRaw('Shop')).toMatchObject({ licenseViolationCount: 0 })
+    })
+  })
 })

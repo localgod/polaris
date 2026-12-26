@@ -42,7 +42,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    // revokeToken enforces ownership via the userId match in the Cypher query.
+    // revokeToken enforces ownership via the userId match in the query.
     const revoked = await tokenService.revokeToken(tokenId, user.id)
 
     if (!revoked) {

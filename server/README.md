@@ -83,8 +83,8 @@ export class TechnologyService {
 
 **Responsibility**: Data access and query execution
 
-- Execute Cypher queries
-- Map database records to domain objects
+- Build and run queries with Drizzle
+- Map rows to domain objects
 - Handle database errors
 - Manage query parameters
 
@@ -92,45 +92,29 @@ export class TechnologyService {
 ```typescript
 // server/repositories/technology.repository.ts
 export class TechnologyRepository extends BaseRepository {
-  async findAll(): Promise<Technology[]> {
-    const query = await loadQuery('technologies/find-all.cypher')
-    const { records } = await this.executeQuery(query)
-    return records.map(record => this.mapToTechnology(record))
+  async exists(name: string): Promise<boolean> {
+    return await this.db.$count(technologies, eq(technologies.name, name)) > 0
   }
 }
 ```
 
-### 4. Query Files (`/database/queries`)
+### 4. Tables (`/database`)
 
-**Responsibility**: Isolated, reusable Cypher queries
+- `schema/` defines the tables, one file per domain
+- `migrations/` holds the SQL generated from them with `npm run db:generate`
 
-- One query per file
-- Parameterized queries
-- Template placeholders (e.g., `{{WHERE_CONDITIONS}}`)
-- Version controlled
-- Testable independently
-
-**Example** (simplified — see the real file for the full query):
-```cypher
-// server/database/queries/technologies/find-all.cypher
-MATCH (t:Technology)
-OPTIONAL MATCH (team:Team)-[:STEWARDED_BY]->(t)
-RETURN t.name as name,
-       t.type as type,
-       team.name as stewardTeamName
-ORDER BY t.type, t.name
-```
+`repositories/neo4j/` and `database/queries/` belong to the former Neo4j database and are unused
+([ADR-0009](../docs/architecture/decisions/0009-migrate-to-postgresql.md)).
 
 ## Utilities (`/utils`)
 
 Auto-imported utilities available throughout the server:
 
-- `query-loader.ts` - Load, cache, and inject placeholders in .cypher files
-- `neo4j.ts` - Neo4j helper functions (e.g., `getFirstRecordOrThrow()`)
+- `db.ts` - PostgreSQL connection (`useDb()`), for repositories
 - `auth.ts` - Authentication and authorization (`requireAuth()`, `requireSuperuser()`, `requireTeamAccess()`, etc.)
 - `response.ts` - Response formatters (`sendSuccess()`, `sendNotFound()`, `sendBadRequest()`, etc.)
 - `repository.ts` - Repository URL utilities (`normalizeRepoUrl()`, `detectScmType()`)
-- `sorting.ts` - Server-side sort utilities (`buildOrderByClause()`, `parseSortParams()`)
+- `sorting.ts` - Server-side sort utilities (`parseSortParams()`)
 - `sbom-validator.ts` - SBOM schema validation (CycloneDX, SPDX)
 - `sbom-request-validator.ts` - SBOM request input validation
 
@@ -160,7 +144,7 @@ import type { Technology } from '~~/types/api'
 ```typescript
 import { BaseRepository } from './base.repository'
 import type { Technology } from '~~/types/api'
-import type { Record as Neo4jRecord } from 'neo4j-driver'
+import { teams } from '../database/schema'
 ```
 
 #### Utils (`server/utils/*.ts`)
@@ -168,13 +152,13 @@ import type { Record as Neo4jRecord } from 'neo4j-driver'
 Files in `server/utils/` are auto-imported throughout the server — no import statement needed:
 
 ```typescript
-// server/repositories/technology.repository.ts
-async findAll() {
-  const query = await loadQuery('technologies/find-all.cypher') // auto-imported
-}
+// server/api/example.get.ts
+export default defineEventHandler(async (event) => {
+  const user = await requireAuth(event) // auto-imported
+})
 ```
 
-Auto-imported utilities include `loadQuery()`, `injectWhereConditions()`, `getFirstRecordOrThrow()`, `requireAuth()`, `sendSuccess()`, `sendNotFound()`, `buildOrderByClause()`, and `createError()`.
+Auto-imported utilities include `requireAuth()`, `sendSuccess()`, `sendNotFound()` and `createError()`.
 
 ### Incorrect Patterns
 
@@ -199,19 +183,19 @@ import { TechnologyService } from '/server/services/technology.service'
 | Repository | Base | Relative | `'./base.repository'` |
 | Any | Types | `~~` alias | `'~~/types/api'` |
 | Any | Utils | Auto-imported | No import needed |
-| Any | Neo4j types | Package | `'neo4j-driver'` |
+| Repository | Tables | Relative | `'../database/schema'` |
 
 ### Troubleshooting
 
 **"Cannot find module '~/server/...'"** or **"ENOENT: no such file or directory, open '/app//server/...'"**: Change to a relative import.
 
-**"loadQuery is not defined"**: Ensure the file is in `server/utils/` — it should be auto-imported.
+**"requireAuth is not defined"**: Ensure the file is in `server/utils/` — it should be auto-imported.
 
 ## Plugins (`/plugins`)
 
 Server plugins for initialization and lifecycle management:
 
-- `neo4j.ts` - Initialize Neo4j driver and verify connectivity
+- `database.ts` - Wait for PostgreSQL at startup, and close the connection at shutdown
 - `sbom-validator.ts` - Compile SBOM JSON schemas at startup
 
 ## Benefits
@@ -222,19 +206,12 @@ Yes **Reusability** - Queries and repositories can be shared
 Yes **Maintainability** - Easy to locate and modify specific functionality  
 Yes **Type Safety** - TypeScript types flow through all layers  
 Yes **Scalability** - Simple to add new entities without touching existing code  
-Yes **Query Management** - Centralized in `/database/queries` with caching  
-Yes **Connection Pooling** - Managed at repository layer via singleton driver  
+Yes **Checked Queries** - Column names and result types come from the table definitions  
+Yes **Connection Pooling** - One pool per process, from `useDb()`  
 
 ## Adding a New Entity
 
-1. **Create query files**:
-   ```
-   server/database/queries/entities/
-   ├── find-all.cypher
-   ├── find-by-id.cypher
-   ├── create.cypher
-   └── update.cypher
-   ```
+1. **Add the table** to `server/database/schema/` and run `npm run db:generate`
 
 2. **Create repository**:
    ```typescript
@@ -299,31 +276,7 @@ test('service calculates correctly', async () => {
 
 ### Integration Tests (Repositories)
 
-Test against real Neo4j database:
-
-```typescript
-import { EntityRepository } from '../server/repositories/entity.repository'
-
-test('repository fetches data', async () => {
-  const repo = new EntityRepository()
-  const entities = await repo.findAll()
-  
-  expect(entities).toBeInstanceOf(Array)
-})
-```
-
-### Query Tests
-
-Test Cypher queries independently:
-
-```typescript
-import { loadQuery } from '../server/utils/query-loader'
-
-test('query loads correctly', async () => {
-  const query = await loadQuery('entities/find-all.cypher')
-  expect(query).toContain('MATCH')
-})
-```
+Test against a real PostgreSQL database. See `test/fixtures/pg-test-helper.ts` and `test/fixtures/pg-factories.ts`, and any spec in `test/server/repositories/`.
 
 ## Nuxt 4 Conventions
 

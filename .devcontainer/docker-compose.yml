@@ -29,6 +29,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
+  # The former database. Kept to copy data from until the rollback window in ADR-0009 has passed.
   neo4j:
     # 5.26 is the final 5.x release (LTS). Pinned so a floating `5-community` tag
     # can't change the store format under the bind-mounted ../.data/neo4j.
@@ -64,7 +65,6 @@ services:
       retries: 20
       start_period: 120s
 
-  # Not used by the application yet — see docs/architecture/decisions/0009-migrate-to-postgresql.md
   postgres:
     image: postgres:17
     container_name: polaris-postgres

@@ -1,89 +1,66 @@
-import type { Driver, QueryResult } from 'neo4j-driver'
-import { loadQueryWithAudit } from '../utils/query-loader'
+import { asc, desc, sql, type AnyColumn, type SQL } from 'drizzle-orm'
+import { auditLogs } from '../database/schema'
+import { useDb, type Db, type DbTransaction } from '../utils/db'
 import { logger } from '../utils/logger'
+import type { SortParams } from '../utils/sorting'
 
-/**
- * Base repository class providing common database operations
- * All repositories should extend this class
- */
+export type NewAuditLog = typeof auditLogs.$inferInsert
+
 export abstract class BaseRepository {
-  // When an injected driver is provided (tests), store it directly.
-  // Otherwise keep undefined and resolve via useDriver() on first use,
-  // so the nuxt-neo4j plugin has time to initialise _driver before any
-  // query runs (avoids "Cannot access '_driver' before initialization").
-  private _injectedDriver: Driver | undefined
+  constructor(private readonly injectedDb?: Db) {}
 
-  constructor(driver?: Driver) {
-    this._injectedDriver = driver
-  }
-
-  protected get driver(): Driver {
-    return this._injectedDriver ?? useDriver()
+  protected get db(): Db {
+    return this.injectedDb ?? useDb()
   }
 
   /**
-   * Execute a Cypher query with parameters
+   * Record audit entries without letting a failure undo the change they describe.
    *
-   * @param query - Cypher query string
-   * @param params - Query parameters
-   * @returns Query result with records
+   * Inside a transaction, the nested one is a savepoint. Without it, one failed
+   * insert would abort the whole surrounding transaction.
    */
-  protected async executeQuery(
-    query: string,
-    params: Record<string, unknown> | object = {}
-  ): Promise<QueryResult> {
-    return await this.driver.executeQuery(query, params)
-  }
-
-  /**
-   * Execute a Cypher query using a session transaction
-   *
-   * This method is useful for complex queries with nested data structures
-   * that may not work well with executeQuery.
-   *
-   * @param query - Cypher query string
-   * @param params - Query parameters
-   * @returns Query result with records
-   */
-  protected async executeQueryWithSession(
-    query: string,
-    params: Record<string, unknown> | object = {}
-  ): Promise<QueryResult> {
-    const session = this.driver.session()
+  protected async auditBestEffort(db: Db | DbTransaction, entries: NewAuditLog | NewAuditLog[]): Promise<void> {
+    const values = Array.isArray(entries) ? entries : [entries]
+    if (values.length === 0) return
     try {
-      const result = await session.executeWrite(async tx => {
-        return await tx.run(query, params)
+      await db.transaction(async (savepoint) => {
+        for (const batch of chunk(values)) await savepoint.insert(auditLogs).values(batch)
       })
-      return result
-    } finally {
-      await session.close()
-    }
-  }
-
-  /**
-   * Write an AuditLog entry (and its :AUDITS link to the governed entity) as
-   * a separate, best-effort transaction after the primary mutation has
-   * already committed. Never throws — a failure here must not roll back or
-   * mask the operation it was recording, mirroring auditFailedOperation()/
-   * auditSensitiveRead() in server/utils/audit.ts.
-   *
-   * @param queryPath - Path to a `{{AUDIT_LOG_WRITE}}`-templated companion query, relative to server/database/queries/
-   * @param params - Bound params the companion query expects (entity match key, auditFields inputs)
-   */
-  protected async attachAuditLogBestEffort(queryPath: string, params: Record<string, unknown>): Promise<void> {
-    try {
-      const query = await loadQueryWithAudit(queryPath)
-      await this.executeQuery(query, params)
     } catch (err) {
-      logger.error({ err, queryPath }, 'Failed to write audit log — primary operation already committed and is not affected')
+      logger.error({ err, operation: values[0]!.operation }, 'Failed to write audit log — the operation it records is not affected')
     }
   }
+}
 
-  /**
-   * Close the driver connection
-   * Only used in testing - production uses singleton
-   */
-  async close(): Promise<void> {
-    await this.driver.close()
-  }
+/** Build ORDER BY from client input. Fields outside `allowed` fall back to the default. */
+export function orderByFrom(sort: SortParams, allowed: Record<string, AnyColumn | SQL>, fallback: SQL): SQL {
+  const expression = sort.sortBy && Object.hasOwn(allowed, sort.sortBy) ? allowed[sort.sortBy] : undefined
+  if (!expression) return fallback
+  return sort.sortOrder === 'desc' ? desc(expression) : asc(expression)
+}
+
+/** Case-insensitive substring match. Unlike LIKE, it treats % and _ literally. */
+export function containsText(column: AnyColumn, search: string): SQL {
+  return sql`position(lower(${search}) in lower(${column})) > 0`
+}
+
+export function toIso(value: Date | null): string | null {
+  return value?.toISOString() ?? null
+}
+
+/** Match any of the ids using one array parameter, since Postgres allows at most 65,535 parameters. */
+export function anyId(column: AnyColumn, ids: string[]): SQL {
+  return sql`${column} = any(${sql.param(ids)}::uuid[])`
+}
+
+/** Split rows for multi-row inserts, for the same reason. */
+export function chunk<T>(rows: T[], size = 1000): T[][] {
+  return Array.from({ length: Math.ceil(rows.length / size) }, (_, i) => rows.slice(i * size, (i + 1) * size))
+}
+
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+
+/** Ids come from URLs. A malformed one should mean "not found", not a database error. */
+export function asUuid(id: string): string {
+  return UUID.test(id) ? id : '00000000-0000-0000-0000-000000000000'
 }

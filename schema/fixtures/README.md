@@ -1,17 +1,17 @@
 # Database Fixtures and Seeding
 
-This directory contains fixture data for seeding the Neo4j database with governance and catalog data.
+This directory contains fixture data for seeding the database.
 
 ## Overview
 
 The seeding system has two complementary parts:
 
-1. **Fixture seeding** (`npm run seed`) - Seeds governance data: teams, technologies, policies, and approvals
+1. **Fixture seeding** (`npm run seed`) - Seeds the teams
 2. **GitHub seeding** (`npm run seed:github`) - Seeds real-world data: systems, repositories, and components from actual GitHub repos
 
 ## Files
 
-- `tech-catalog.json` - Governance fixture data (teams, technologies, policies, approvals)
+- `tech-catalog.json` - Teams, and the technologies to create from imported components
 - `github-repos.json` - Configuration for GitHub repository SBOM seeding
 - `../scripts/seed.ts` - Fixture seeding script
 - `../scripts/seed-github.ts` - GitHub SBOM seeding script
@@ -21,7 +21,7 @@ The seeding system has two complementary parts:
 ### Full Database Seeding (Recommended)
 
 The `seed:github` command performs a complete seeding:
-1. Seeds governance data (teams, technologies, policies, approvals)
+1. Seeds the teams
 2. Clones GitHub repositories and generates SBOMs
 3. Creates systems, repositories, and components
 
@@ -55,68 +55,17 @@ npm run seed:github -- --clear
 
 ## Fixture Data Structure
 
-The `tech-catalog.json` file contains governance data only:
-
-### Teams (5 teams)
-
-- Frontend Platform
-- Backend Platform
-- Data Platform
-- DevOps
-- Security
-
-### Technologies (14 technologies)
-
-Curated technology catalog with approval status:
-
-- **Approved**: React, Vue, Node.js, PostgreSQL, Neo4j, Express, TypeScript, Docker, Redis
-- **Deprecated**: Angular, jQuery, Lodash
-- **Experimental**: MongoDB, MySQL
-
-### Versions (7 versions)
-
-Specific versions for major technologies with EOL dates.
-
-### Policies (6 policies)
-
-Governance rules:
-
-- Technology Approval Required
-- Database Version Compliance
-- Migration Target Required
-- High Risk Technology Approval
-- License Compliance
-- EOL Warning
-
-### Approvals (14 approvals)
-
-Team-technology approval relationships with TIME categories:
-
-- **tolerate**: Acceptable for now, not actively recommended
-- **invest**: Recommended, actively invested in
-- **migrate**: Being phased out, plan a migration away
-- **eliminate**: Not permitted; also the default when no approval exists (see ADR-0005)
-
-## Relationships Created
-
-The seed script creates:
-
-- `(Team)-[:STEWARDED_BY]->(Technology)`
-- `(Team)-[:APPROVES]->(Technology)` with TIME properties
-- `(VersionConstraint)-[:GOVERNS]->(Technology)`
-- `(Team)-[:SUBJECT_TO]->(VersionConstraint)`
+- `teams`: added by `npm run seed`
+- `component_technologies`: technologies that `npm run seed:github` creates, each from an imported component, with `ownerTeam` as its steward
+- `github_systems`: which team owns each imported system
 
 ## What GitHub Seeding Adds
 
 Running `npm run seed:github` adds:
 
-- `System` nodes (from repository configuration)
-- `Repository` nodes (linked to systems)
-- `Component` nodes (from generated SBOMs)
-- `License` nodes (from component licenses)
-- `(System)-[:USES]->(Component)` relationships
-- `(System)-[:HAS_SOURCE_IN]->(Repository)` relationships
-- `(Component)-[:HAS_LICENSE]->(License)` relationships
+- Systems and their repositories (from the configuration)
+- Components, their licenses, and which system uses them (from the generated SBOMs)
+- Technologies, from the components that match `component_technologies`
 
 ### GitHub API Integration
 
@@ -132,9 +81,9 @@ This means the `branch` and `description` values in `github-repos.json` are fall
 
 ```bash
 # 1. Run migrations (automatic on environment start)
-npm run migrate:up
+npm run db:migrate
 
-# 2. Full seed (governance + GitHub repos)
+# 2. Full seed (teams + GitHub repos)
 npm run seed:github
 ```
 
@@ -156,54 +105,33 @@ npm run seed:github
 
 ### Adding a New Technology
 
+Add it to `component_technologies`. It is only created if an imported repository uses the component:
+
 ```json
 {
-  "technologies": [
+  "component_technologies": [
     {
-      "name": "Kotlin",
-      "type": "language",
-      "vendor": "JetBrains",
-      "lastReviewed": "2025-10-01"
+      "componentName": "react",
+      "packageManager": "npm",
+      "technology": { "name": "React", "type": "framework", "domain": "framework", "vendor": "Meta" },
+      "ownerTeam": "Frontend Platform"
     }
   ]
 }
 ```
 
-### Adding an Approval
-
-```json
-{
-  "approvals": {
-    "team_technology_approvals": [
-      {
-        "team": "Mobile Platform",
-        "technology": "Kotlin",
-        "time": "invest",
-        "approvedAt": "2024-01-15",
-        "notes": "Primary mobile language",
-        "approvedBy": "Tech Lead"
-      }
-    ]
-  }
-}
-```
-
 ## Idempotency
 
-Both seed scripts use `MERGE` statements, ensuring:
-
-1. **No duplicates**: Running multiple times won't create duplicate nodes
-2. **Updates properties**: Existing nodes get updated properties
-3. **Safe relationships**: Relationships are merged, not duplicated
+Both seed scripts can run several times. Existing teams are updated, and existing technologies are left as they are.
 
 ## Troubleshooting
 
 ### Seed script fails with connection error
 
-Ensure Neo4j is running:
+Ensure PostgreSQL is running:
 
 ```bash
-docker compose -f .devcontainer/docker-compose.yml ps neo4j
+docker compose -f .devcontainer/docker-compose.yml ps postgres
 ```
 
 ### GitHub seeding fails with API error

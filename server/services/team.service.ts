@@ -1,8 +1,7 @@
 import { TeamRepository } from '../repositories/team.repository'
-import type { Team, TeamApprovalsResult, TeamConstraintsResult, TeamUsageResult, ApprovalStatus, StewardshipGaps } from '../repositories/team.repository'
+import type { Team, TeamConstraintsResult, TeamUsageResult, ApprovalStatus, StewardshipGaps } from '../repositories/team.repository'
 import type { SortParams } from '../utils/sorting'
 import { buildAuditChanges, buildDeleteChanges } from '../utils/audit-diff'
-import { toDateString } from '../utils/neo4j'
 import { logger } from '../utils/logger'
 
 /**
@@ -78,9 +77,8 @@ export class TeamService {
 
   /**
    * Get a team by name, enriched with the technologies it uses (in addition
-   * to the ones it stewards) and its technology approvals — merged in from
-   * findUsage()/findApprovals() so the team detail page doesn't need to call
-   * three separate endpoints.
+   * to the ones it stewards), so the team detail page doesn't need to call
+   * a second endpoint.
    *
    * @param name - Team name
    * @returns Team or null if not found
@@ -91,10 +89,7 @@ export class TeamService {
       return null
     }
 
-    const [usage, approvals] = await Promise.all([
-      this.teamRepo.findUsage(name),
-      this.teamRepo.findApprovals(name)
-    ])
+    const usage = await this.teamRepo.findUsage(name)
 
     const stewardedNames = new Set((team.technologies ?? []).map(t => t.name))
     const usedTechnologies = usage.usage
@@ -107,12 +102,6 @@ export class TeamService {
       }))
 
     team.technologies = [...(team.technologies ?? []), ...usedTechnologies]
-    team.approvals = approvals.technologyApprovals.map(a => ({
-      technologyName: a.technology,
-      timeCategory: a.time,
-      approvedAt: toDateString(a.approvedAt),
-      approvedBy: a.approvedBy
-    }))
 
     return team
   }
@@ -233,27 +222,6 @@ export class TeamService {
 
     await this.teamRepo.delete(name, userId, changes, realUserId)
     logger.info({ name, userId }, 'Team deleted')
-  }
-
-  /**
-   * Get team approvals
-   * 
-   * Business rules:
-   * - Team must exist
-   * 
-   * @param name - Team name
-   * @returns Team approvals result
-   * @throws Error if team not found
-   */
-  async findApprovals(name: string): Promise<TeamApprovalsResult> {
-    try {
-      return await this.teamRepo.findApprovals(name)
-    } catch (error) {
-      throw createError({
-        statusCode: 404,
-        message: error instanceof Error ? error.message : `Team '${name}' not found`
-      })
-    }
   }
 
   /**

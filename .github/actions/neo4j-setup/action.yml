@@ -1,5 +1,5 @@
 name: Neo4j Setup
-description: Wait for Neo4j to be ready, run migrations, and seed the database.
+description: Wait for Neo4j to be ready and run its migrations. Only for the retired Neo4j specs (ADR-0009).
 
 inputs:
   neo4j-uri:
@@ -36,11 +36,3 @@ runs:
         NEO4J_USERNAME: ${{ inputs.neo4j-username }}
         NEO4J_PASSWORD: ${{ inputs.neo4j-password }}
       run: npm run migrate:up
-
-    - name: Seed database
-      shell: bash
-      env:
-        NEO4J_URI: ${{ inputs.neo4j-uri }}
-        NEO4J_USERNAME: ${{ inputs.neo4j-username }}
-        NEO4J_PASSWORD: ${{ inputs.neo4j-password }}
-      run: npm run seed:clear

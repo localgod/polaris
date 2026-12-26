@@ -127,7 +127,7 @@ const roles = [
   {
     icon: 'i-lucide-eye',
     title: 'Unauthenticated',
-    description: 'Can browse read-only data: systems, components, technologies, teams, licenses, version constraints, violations, and approvals.',
+    description: 'Can browse read-only data: systems, components, technologies, teams, licenses, version constraints, and violations.',
   },
   {
     icon: 'i-lucide-user',
@@ -192,7 +192,6 @@ const accessRows = [
   { element: 'Licenses', view: 'Public', create: '—', edit: '—', delete: '—', notes: 'Discovered via SBOM ingestion; not directly managed' },
   { element: 'License Allow/Deny', view: 'Superuser', create: 'Superuser', edit: 'Superuser', delete: 'Superuser', notes: 'Superusers manage the organization license whitelist. A license with no recorded decision defaults to not allowed. Bulk status updates are all-or-nothing — if any license in the batch doesn\'t exist, none of the batch is applied.' },
   { element: 'Violations', view: 'Authenticated', create: '—', edit: '—', delete: '—', notes: 'Compliance and version constraint violations; read-only for authenticated users' },
-  { element: 'Approvals', view: 'Public', create: 'Authenticated', edit: '—', delete: '—', notes: 'Team members approve technologies for their team. Superusers can record an approval on behalf of any team, bypassing the membership check.' },
   { element: 'SBOMs', view: '—', create: 'Authenticated', edit: '—', delete: '—', notes: 'Submitted via API; creates/updates components and licenses. The repositoryUrl must already match a registered System — submission never creates a System implicitly.' },
   { element: 'Audit Logs', view: 'Authenticated', create: '—', edit: '—', delete: '—', notes: 'Automatically generated; read-only' },
   { element: 'GitHub Import', view: '—', create: 'Superuser', edit: '—', delete: '—', notes: 'Creates a system from a GitHub repo without cloning' },
@@ -218,7 +217,6 @@ const creationRows = [
   { element: 'API Tokens (technical users)', method: 'Generated via the Users admin page by superusers' },
   { element: 'Version Constraints', method: 'Created via the UI by authenticated users' },
   { element: 'Licenses', method: 'Discovered automatically from SBOM component metadata' },
-  { element: 'Approvals', method: 'Created when a team member approves a technology for their team' },
   { element: 'Audit Logs', method: 'Generated automatically on every create, update, and delete operation' },
 ]
 

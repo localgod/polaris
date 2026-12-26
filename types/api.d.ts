@@ -568,20 +568,6 @@ export interface Technology {
   componentCount: number
   constraintCount: number
   versions: string[]
-  approvals: TechnologyApproval[]
-}
-
-export interface TechnologyApproval {
-  team?: string
-  time?: TimeValue
-  environment?: SystemEnvironment | null
-  approvedAt?: string
-  deprecatedAt?: string
-  eolDate?: string
-  migrationTarget?: string
-  notes?: string
-  approvedBy?: string
-  approvedByName?: string | null
 }
 
 export interface System {
@@ -616,7 +602,6 @@ export interface Team {
   members?: Array<{ name: string; email: string; role: 'Manager' | 'Member' }>
   systems?: Array<{ name: string; businessCriticality: string | null; environment: string | null }>
   technologies?: Array<{ name: string; type: string | null; timeCategory: string | null; relationship: 'Steward' | 'User' }>
-  approvals?: Array<{ technologyName: string; timeCategory: string | null; approvedAt: string | null; approvedBy: string | null }>
 }
 
 export interface VersionConstraint {

@@ -48,7 +48,7 @@ export class VersionConstraintService {
     })
 
     // Waiver exclusion: version-constraint violations are only partly
-    // Cypher-determined (semver check above happens in JS), so unlike
+    // determined by the query (semver check above happens in JS), so unlike
     // license/compliance the waiver check can't live inside a single query —
     // annotate/filter this already-computed set against tracked waivers instead.
     const naturalKeys = violations.map(v => `${v.system}|${v.componentPurl}|${v.constraint.name}`)

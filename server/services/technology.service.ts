@@ -1,4 +1,4 @@
-import { TechnologyRepository, type TechnologyDetail, type TechnologyGraphRow, type CreateTechnologyFromComponentParams, type UpdateTechnologyParams, type UpsertApprovalParams } from '../repositories/technology.repository'
+import { TechnologyRepository, type TechnologyDetail, type TechnologyGraphRow, type CreateTechnologyFromComponentParams, type UpdateTechnologyParams } from '../repositories/technology.repository'
 import { SBOMRepository } from '../repositories/sbom.repository'
 import type { EOLStatus, EOLStatusValue, Technology, ComponentType, TechnologyDomain, TimeValue, TechnologyLifecycleSummary, TechnologyVersionLifecycle } from '~~/types/api'
 import type { SortParams } from '../utils/sorting'
@@ -21,17 +21,6 @@ const VALID_DOMAINS = [
 const VALID_TIME_VALUES = [
   'tolerate', 'invest', 'migrate', 'eliminate'
 ] as const satisfies TimeValue[]
-
-export interface SetApprovalInput {
-  technologyName: string
-  teamName: string
-  time: string
-  notes?: string
-  environment?: string | null
-  userId: string
-  realUserId?: string | null
-  correlationId?: string | null
-}
 
 export interface CreateTechnologyFromComponentInput {
   name: string
@@ -404,68 +393,6 @@ export class TechnologyService {
       userId: input.userId
     }, 'Components linked to technology by name')
     return { technologyName: result.technologyName, name: result.name, count: result.count }
-  }
-
-  /**
-   * Set or update a team's TIME approval for a technology
-   */
-  async setApproval(input: SetApprovalInput): Promise<{ time: string; team: string }> {
-    if (!VALID_TIME_VALUES.includes(input.time as TimeValue)) {
-      throw createError({
-        statusCode: 422,
-        message: `Invalid TIME value. Must be one of: ${VALID_TIME_VALUES.join(', ')}`
-      })
-    }
-
-    const VALID_ENVIRONMENTS = ['dev', 'test', 'staging', 'prod']
-    if (input.environment && !VALID_ENVIRONMENTS.includes(input.environment)) {
-      throw createError({
-        statusCode: 422,
-        message: `Invalid environment. Must be one of: ${VALID_ENVIRONMENTS.join(', ')}`
-      })
-    }
-
-    const exists = await this.techRepo.exists(input.technologyName)
-    if (!exists) {
-      throw createError({
-        statusCode: 404,
-        message: `Technology '${input.technologyName}' not found`
-      })
-    }
-
-    const environment = input.environment ?? null
-
-    // Fetch existing approval for this (team, environment) pair to compute the diff
-    const existing = await this.techRepo.findExistingApproval(input.technologyName, input.teamName, environment)
-    const before: Record<string, unknown> = {
-      time: existing?.time ?? null,
-      notes: existing?.notes ?? null,
-    }
-    const after: Record<string, unknown> = {
-      time: input.time,
-      notes: input.notes ?? null,
-    }
-    const changes = buildAuditChanges(before, after, ['time', 'notes'])
-    // Team and environment don't "change" on an upsert, but recording them in
-    // `changes` (not just entityId) answers "which teams approved tech X in
-    // prod?" directly from the audit trail.
-    changes.team = { before: input.teamName, after: input.teamName }
-    changes.environment = { before: environment, after: environment }
-
-    const params: UpsertApprovalParams = {
-      technologyName: input.technologyName,
-      teamName: input.teamName,
-      time: input.time,
-      notes: input.notes?.trim() || null,
-      environment,
-      userId: input.userId,
-      realUserId: input.realUserId ?? null,
-      correlationId: input.correlationId ?? null
-    }
-
-    const result = await this.techRepo.upsertApproval({ ...params, changes })
-    logger.info({ technologyName: input.technologyName, teamName: input.teamName, time: input.time, userId: input.userId }, 'Technology approval set')
-    return result
   }
 
   /**

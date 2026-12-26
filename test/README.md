@@ -127,56 +127,42 @@ expect(result.count).toBe(mockComponents.length)
 
 **Purpose:** Test database queries and data mapping
 
-**Approach:** Use test database with isolation
+**Approach:** Use a separate database that is emptied before each test
 - Yes Test actual database queries
-- Yes Test data mapping from Neo4j
+- Yes Test data mapping from rows
 - Yes Test query correctness
-- Yes Use test data prefixes (`test_`)
 - No No business logic
 - No No API concerns
 
+`test/fixtures/pg-test-helper.ts` creates and migrates the database on first use, and
+`test/fixtures/pg-factories.ts` adds data. No name prefixes are needed.
+
 **Example:**
 ```typescript
-import neo4j from 'neo4j-driver'
-import { cleanupTestData } from '../../fixtures/db-cleanup'
+let ctx: PgTestContext
+const add = factories(() => ctx.db)
 
-const TEST_PREFIX = 'test_component_repo_'
-let driver: Driver
-
-beforeEach(async () => {
-  componentRepo = new ComponentRepository(driver)
-  await cleanupTestData(driver, { prefix: TEST_PREFIX })
-})
-
-// Create test data
-await session.run(`
-  CREATE (c:Component {
-    name: $name,
-    version: $version
-  })
-`, { name: `${TEST_PREFIX}react`, version: '18.2.0' })
-
-// Test repository
-const result = await componentRepo.findAll()
-expect(result.find(c => c.name === `${TEST_PREFIX}react`)).toBeDefined()
-```
-
-#### Postgres repository tests (`test/server/repositories/postgres/`)
-
-These use a separate database, so they need no name prefixes. `test/fixtures/pg-test-helper.ts`
-creates and migrates it on first use:
-
-```typescript
 beforeAll(async () => { ctx = await getPgTestContext() })
 afterAll(async () => { await ctx?.close() })
 beforeEach(async (test) => {
   if (!ctx.available) return test.skip()
   await truncateAll(ctx.db)
 })
+
+it('finds an existing technology', async () => {
+  await add.technology('Vue')
+  expect(await new TechnologyRepository(ctx.db).exists('Vue')).toBe(true)
+})
 ```
 
 Set `DATABASE_TEST_URL` to use another server. The database name must end in `_test`, because
 every table is emptied. Without a server the specs are skipped locally and fail in CI.
+
+#### Retired Neo4j specs
+
+`test/server/repositories/neo4j/`, `test/schema/` and the `.feature` specs in `test/integration/`
+test the former database. They stay until the rollback window in
+[ADR-0009](../docs/architecture/decisions/0009-migrate-to-postgresql.md) has passed. Don't add to them.
 
 ### Layer 4: Backend Integration Tests (`test/integration/`)
 
@@ -483,6 +469,8 @@ npm run test -- --run test/server/api/pagination.spec.ts
 - [Service Layer Pattern](../docs/architecture/service-layer-pattern.md) - Architecture overview
 
 ## Test Data Isolation
+
+This section and the next are about the retired Neo4j specs. Postgres specs have their own database.
 
 Neo4j Community Edition doesn't support multiple databases, so tests share the same database as development. Tests use namespace-based isolation with a strict prefixing convention.
 

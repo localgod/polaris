@@ -1,341 +1,179 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import type { QueryResult, Session } from 'neo4j-driver'
+import { eq } from 'drizzle-orm'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { componentAdvisories, healthRefreshJobItems, healthSnapshots, systems } from '../../../server/database/schema'
 import { HealthRefreshRepository } from '../../../server/repositories/health-refresh.repository'
-import { cleanupTestData, getTestContext, type TestContext } from '../../fixtures/neo4j-test-helper'
+import { DashboardRepository } from '../../../server/repositories/dashboard.repository'
+import { factories } from '../../fixtures/pg-factories'
+import { getPgTestContext, truncateAll, type PgTestContext } from '../../fixtures/pg-test-helper'
 
-const PREFIX = 'test_health_refresh_repo_'
-let ctx: TestContext
+let ctx: PgTestContext
 let repo: HealthRefreshRepository
-let session: Session
+const add = factories(() => ctx.db)
 
-function record(values: Record<string, unknown>) {
-  return {
-    get: (key: string) => values[key]
-  }
-}
-
-beforeAll(async () => { ctx = await getTestContext() })
-afterAll(async () => { if (ctx.neo4jAvailable) await cleanupTestData(ctx.driver, { prefix: PREFIX }) })
-
-beforeEach(async () => {
-  if (!ctx.neo4jAvailable) return
-  await cleanupTestData(ctx.driver, { prefix: PREFIX })
-  repo = new HealthRefreshRepository(ctx.driver)
-  session = ctx.driver.session()
+beforeAll(async () => {
+  ctx = await getPgTestContext()
+  repo = new HealthRefreshRepository(ctx.db)
+})
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-afterEach(async () => { if (session) await session.close() })
+const purl = (name: string) => `pkg:npm/${name}@1.0.0`
+const snapshot = (name: string, values: Record<string, unknown>, advisories?: string[]) => repo.upsertHealthSnapshot({
+  componentPurl: purl(name),
+  componentName: name,
+  values,
+  advisories: advisories?.map(id => ({
+    id, aliases: [`CVE-${id}`], summary: 's', cvssVector: null, cvssScore: 9.8, advisoryUrl: 'https://osv.dev',
+    publishedAt: '2026-05-01T00:00:00Z', modifiedAt: null, source: 'OSV.dev'
+  }))
+})
+
+/** Shop uses a and b directly, and c through another package. Nothing uses d. */
+beforeEach(async () => {
+  if (!ctx.available) return
+  await add.system('Shop')
+  await add.system('Blog')
+  await add.component('a', { usedBy: { Shop: {}, Blog: {} } })
+  await add.component('b', { usedBy: { Shop: {} } })
+  await add.component('c', { usedBy: { Shop: { isDirect: false } } })
+  await add.component('d')
+})
 
 describe('HealthRefreshRepository', () => {
-  describe('[pin] getDashboardSummary()', () => {
-    it('maps cross-system health dashboard summary aggregates', async () => {
-      class TestHealthRefreshRepository extends HealthRefreshRepository {
-        protected override async executeQuery(query: string): Promise<QueryResult> {
-          if (query.includes('vulnerableComponents')) {
-            return { records: [record({
-              vulnerableComponents: 8,
-              criticalComponents: 2,
-              highComponents: 3,
-              criticalVulnerabilities: 4,
-              highVulnerabilities: 6
-            })] } as QueryResult
-          }
-          if (query.includes('affectedSystems') && query.includes('vulnerabilityTotal')) {
-            return { records: [record({ affectedSystems: 5 })] } as QueryResult
-          }
-          if (query.includes('Advisory')) {
-            return { records: [record({
-              id: 'GHSA-1234',
-              aliases: ['CVE-2026-1234'],
-              summary: 'Example advisory',
-              cvssScore: 9.8,
-              affectedComponents: 2,
-              affectedSystems: 4
-            })] } as QueryResult
-          }
-          if (query.includes('totalComponents')) {
-            return { records: [record({
-              totalComponents: 20,
-              refreshedComponents: 15,
-              staleComponents: 3,
-              neverCheckedComponents: 5
-            })] } as QueryResult
-          }
-          if (query.includes('failedItems')) {
-            return { records: [record({ failedItems: 2 })] } as QueryResult
-          }
-          if (query.includes('criticalSystems')) {
-            return { records: [record({
-              systems: 3,
-              criticalSystems: 1,
-              highSystems: 2,
-              affectedComponents: 4
-            })] } as QueryResult
-          }
-          if (query.includes('topItems')) {
-            return { records: [record({
-              total: 6,
-              topItems: [{ name: 'OldTech', version: '1.0.0', systemCount: 3 }]
-            })] } as QueryResult
-          }
-          throw new Error(`Unexpected query: ${query}`)
-        }
-      }
-
-      const summary = await new TestHealthRefreshRepository().getDashboardSummary()
-
-      expect(summary).toEqual({
-        vulnerabilityExposure: {
-          vulnerableComponents: 8,
-          criticalComponents: 2,
-          highComponents: 3,
-          affectedSystems: 5,
-          criticalVulnerabilities: 4,
-          highVulnerabilities: 6
-        },
-        advisoryHotspots: [{
-          id: 'GHSA-1234',
-          aliases: ['CVE-2026-1234'],
-          summary: 'Example advisory',
-          cvssScore: 9.8,
-          affectedComponents: 2,
-          affectedSystems: 4
-        }],
-        refreshCoverage: {
-          totalComponents: 20,
-          refreshedComponents: 15,
-          staleComponents: 3,
-          neverCheckedComponents: 5,
-          failedItems: 2
-        },
-        criticalSystemsAtRisk: {
-          systems: 3,
-          criticalSystems: 1,
-          highSystems: 2,
-          affectedComponents: 4
-        },
-        eolExposure: {
-          total: 6,
-          topItems: [{ name: 'OldTech', version: '1.0.0', systemCount: 3 }]
-        }
-      })
-    })
-  })
-
   describe('[contract] enqueueForSystem() and upsertHealthSnapshot()', () => {
-    it('enqueues one item per component linked to a system', async () => {
-      if (!ctx.neo4jAvailable) return
+    it('adds one item for each component the system uses', async () => {
+      const job = (await repo.findById(await repo.enqueueForSystem('Blog', 'corr')))!
 
-      await session.run(`
-        CREATE (s:System {name: $systemName})
-        CREATE (a:Component {name: $componentAName, version: '1.0.0', packageManager: 'npm', purl: $componentAPurl})
-        CREATE (b:Component {name: $componentBName, version: '2.0.0', packageManager: 'npm', purl: $componentBPurl})
-        CREATE (other:Component {name: $otherName, version: '3.0.0', packageManager: 'npm', purl: $otherPurl})
-        CREATE (s)-[:USES]->(a)
-        CREATE (s)-[:USES]->(b)
-      `, {
-        systemName: `${PREFIX}system`,
-        componentAName: `${PREFIX}a`,
-        componentAPurl: `${PREFIX}pkg:a@1.0.0`,
-        componentBName: `${PREFIX}b`,
-        componentBPurl: `${PREFIX}pkg:b@2.0.0`,
-        otherName: `${PREFIX}other`,
-        otherPurl: `${PREFIX}pkg:other@3.0.0`
-      })
+      expect(job).toMatchObject({ status: 'queued', trigger: 'sbom_import', systemName: 'Blog', totalItems: 1, correlationId: 'corr' })
+      expect(job.items).toMatchObject([{ componentPurl: purl('a'), componentVersion: '1.0.0', status: 'pending', failedSources: [] }])
+    })
 
-      const jobId = await repo.enqueueForSystem(`${PREFIX}system`)
-      const job = await repo.findById(jobId)
+    it('adds every component in use once when no system is given', async () => {
+      const job = (await repo.findById(await repo.enqueueAll()))!
+      expect(job).toMatchObject({ trigger: 'scheduled', systemName: null, totalItems: 3 })
+      expect(job.items.map(item => item.componentName)).toEqual(['a', 'b', 'c'])
+    })
 
-      expect(job).toMatchObject({
-        id: jobId,
-        status: 'queued',
-        trigger: 'sbom_import',
-        systemName: `${PREFIX}system`,
-        totalItems: 2
-      })
-      expect(job?.items.map(item => item.componentPurl).sort()).toEqual([
-        `${PREFIX}pkg:a@1.0.0`,
-        `${PREFIX}pkg:b@2.0.0`
+    it('updates the given values and replaces the advisories', async () => {
+      await snapshot('a', { eolStatus: 'active', vulnerabilityTotal: 1, eolRefreshedAt: '2026-01-01T00:00:00.000Z' }, ['old'])
+      await snapshot('a', { vulnerabilityTotal: 2 }, ['new', 'new'])
+      await snapshot('a', { isDeprecated: true })
+
+      expect(await ctx.db.select().from(healthSnapshots)).toMatchObject([
+        { eolStatus: 'active', vulnerabilityTotal: 2, isDeprecated: true, eolRefreshedAt: new Date('2026-01-01') }
       ])
+      expect((await ctx.db.select().from(componentAdvisories)).map(row => row.advisoryId)).toEqual(['new'])
+
+      await snapshot('a', {}, [])
+      expect(await ctx.db.$count(componentAdvisories)).toBe(0)
     })
 
-    it('upserts mutable snapshots and replaces stale advisory relationships', async () => {
-      if (!ctx.neo4jAvailable) return
+    it('ignores components that no longer exist, and rejects values it cannot store', async () => {
+      await snapshot('gone', { eolStatus: 'active' })
+      expect(await ctx.db.$count(healthSnapshots)).toBe(0)
+      await expect(snapshot('a', { typo: 1 })).rejects.toThrow('typo')
+    })
+  })
 
-      await session.run(`
-        CREATE (c:Component {name: $componentName, version: '1.0.0', packageManager: 'npm', purl: $componentPurl})
-        CREATE (stale:Advisory {id: $staleAdvisoryId, aliases: [], source: 'OSV.dev'})
-        CREATE (c)-[:HAS_ADVISORY {observedAt: datetime()}]->(stale)
-      `, {
-        componentName: `${PREFIX}component`,
-        componentPurl: `${PREFIX}pkg:component@1.0.0`,
-        staleAdvisoryId: `${PREFIX}GHSA-stale`
-      })
+  describe('[pin] claimNextQueuedJob()', () => {
+    it('gives each job to one worker, oldest first', async () => {
+      const first = await repo.enqueueForSystem('Shop')
+      const second = await repo.enqueueForSystem('Blog')
 
-      await repo.upsertHealthSnapshot({
-        componentPurl: `${PREFIX}pkg:component@1.0.0`,
-        componentName: `${PREFIX}component`,
-        values: {
-          eolStatus: 'active',
-          eolSource: 'endoflife.date',
-          vulnerabilityTotal: 1,
-          vulnerabilityCritical: 1,
-          vulnerabilitySource: 'OSV.dev'
+      const claimed = await Promise.all([repo.claimNextQueuedJob(), repo.claimNextQueuedJob()])
+
+      expect(claimed.sort()).toEqual([first, second].sort())
+      expect(await repo.claimNextQueuedJob()).toBeNull()
+      expect(await repo.findById(first)).toMatchObject({ status: 'running', error: null })
+    })
+  })
+
+  describe('[pin] job progress', () => {
+    it('counts finished items, and completes only when none are left', async () => {
+      const id = await repo.enqueueForSystem('Shop')
+      const [a, b, c] = await repo.getPendingItems(id)
+      await repo.markItemRunning(id, a!.id)
+      await repo.markItemFinished(id, a!.id, 'failed', { failedSources: ['OSV.dev'], failedFields: ['x'], errorSummary: 'boom' })
+      await repo.markItemFinished(id, b!.id, 'refreshed')
+      await repo.markJobCompletedIfDone(id)
+
+      expect(await repo.findById(id)).toMatchObject({ status: 'queued', completedItems: 2, failedItems: 1 })
+      expect((await repo.getPendingItems(id, 5)).map(item => item.id)).toEqual([c!.id])
+
+      await repo.markItemFinished(id, c!.id, 'skipped')
+      await repo.markJobCompletedIfDone(id)
+      const done = (await repo.findById(id))!
+      expect(done).toMatchObject({ status: 'completed', completedItems: 3 })
+      expect(done.items[0]).toMatchObject({ status: 'failed', failedSources: ['OSV.dev'], failedFields: ['x'], errorSummary: 'boom' })
+    })
+
+    it('cancels an unfinished job with its items, but not a finished one', async () => {
+      const id = await repo.enqueueForSystem('Shop')
+      await repo.markCancelled(id)
+      await repo.cancelPendingItems(id)
+      const cancelled = (await repo.findById(id))!
+      expect(cancelled.status).toBe('cancelled')
+      expect(cancelled.items.every(item => item.status === 'skipped' && item.finishedAt)).toBe(true)
+
+      const empty = await repo.enqueueForSystem('Unknown')
+      await repo.markJobCompletedIfDone(empty)
+      await repo.markCancelled(empty)
+      expect(await repo.getStatus(empty)).toBe('completed')
+    })
+
+    it('lists, filters and deletes jobs', async () => {
+      const shop = await repo.enqueueForSystem('Shop')
+      const blog = await repo.enqueueForSystem('Blog')
+      await repo.markJobFailed(blog, 'boom')
+      const ids = async (filters = {}) => (await repo.findAll(filters)).jobs.map(job => job.id)
+
+      expect(await ids()).toEqual([blog, shop])
+      expect(await ids({ statuses: ['failed'] })).toEqual([blog])
+      expect(await ids({ search: 'SHO' })).toEqual([shop])
+      expect(await repo.findAll({ limit: 1 })).toMatchObject({ total: 2, jobs: [{ id: blog, error: 'boom' }] })
+
+      await repo.delete(shop)
+      expect(await repo.findById(shop)).toBeNull()
+      expect(await ctx.db.$count(healthRefreshJobItems, eq(healthRefreshJobItems.jobId, shop))).toBe(0)
+      expect(await repo.getStatus('not-an-id')).toBeNull()
+    })
+  })
+
+  describe('[pin] dashboards', () => {
+    beforeEach(async () => {
+      if (!ctx.available) return
+      await ctx.db.update(systems).set({ businessCriticality: 'critical' }).where(eq(systems.name, 'Shop'))
+      await snapshot('a', { vulnerabilityTotal: 3, vulnerabilityCritical: 1, vulnerabilityHigh: 2, vulnerabilityRefreshedAt: new Date().toISOString() }, ['X'])
+      await snapshot('b', { eolStatus: 'unsupported', eolRefreshedAt: '2026-01-01T00:00:00.000Z', vulnerabilityRefreshedAt: new Date().toISOString() })
+      await snapshot('c', { eolStatus: 'approaching_eol', vulnerabilityTotal: 1 })
+      await snapshot('d', { eolStatus: 'unsupported' })
+    })
+
+    it('summarizes health across systems', async () => {
+      expect(await repo.getDashboardSummary()).toEqual({
+        vulnerabilityExposure: {
+          vulnerableComponents: 2, criticalComponents: 1, highComponents: 1, affectedSystems: 2, criticalVulnerabilities: 1, highVulnerabilities: 2
         },
-        advisories: [{
-          id: `${PREFIX}GHSA-current`,
-          aliases: [`${PREFIX}CVE-2026-1234`],
-          summary: 'Current advisory',
-          cvssVector: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H',
-          cvssScore: 9.8,
-          advisoryUrl: 'https://osv.dev/vulnerability/GHSA-current',
-          publishedAt: '2026-05-01T00:00:00Z',
-          modifiedAt: '2026-05-02T00:00:00Z',
-          source: 'OSV.dev'
-        }]
+        advisoryHotspots: [{ id: 'X', aliases: ['CVE-X'], summary: 's', cvssScore: 9.8, affectedComponents: 1, affectedSystems: 2 }],
+        refreshCoverage: { totalComponents: 2, refreshedComponents: 2, staleComponents: 1, neverCheckedComponents: 0, failedItems: 0 },
+        criticalSystemsAtRisk: { systems: 1, criticalSystems: 1, highSystems: 0, affectedComponents: 2 },
+        eolExposure: { total: 1, topItems: [{ name: 'b', version: '1.0.0', systemCount: 1 }] }
       })
+    })
 
-      const result = await session.run(`
-        MATCH (c:Component {purl: $componentPurl})-[:HAS_HEALTH_SNAPSHOT]->(h:HealthSnapshot)
-        OPTIONAL MATCH (c)-[:HAS_ADVISORY]->(a:Advisory)
-        RETURN h, collect(a.id) AS advisoryIds
-      `, {
-        componentPurl: `${PREFIX}pkg:component@1.0.0`
+    it('counts what the front page shows', async () => {
+      await add.component('b', { version: '2.0.0', usedBy: { Blog: {} } })
+      await add.license('MIT', await add.component('e'), { category: 'permissive' })
+
+      expect(await new DashboardRepository(ctx.db).getCounts()).toEqual({
+        technologies: 0, systems: 2, components: 2, versionConstraints: 0,
+        criticality: { critical: 1, high: 0, medium: 0, low: 0 },
+        licenses: { total: 1, permissive: 1, copyleft: 0 },
+        lifecycle: { unsupported: 2, approaching: 1, systems: 1 }
       })
-
-      const snapshot = result.records[0]?.get('h').properties
-      expect(snapshot).toMatchObject({
-        componentPurl: `${PREFIX}pkg:component@1.0.0`,
-        componentName: `${PREFIX}component`,
-        eolStatus: 'active',
-        eolSource: 'endoflife.date',
-        vulnerabilityTotal: 1,
-        vulnerabilityCritical: 1,
-        vulnerabilitySource: 'OSV.dev'
-      })
-      expect(result.records[0]?.get('advisoryIds')).toEqual([`${PREFIX}GHSA-current`])
-    })
-  })
-
-  describe('[pin] findAll()', () => {
-    it('filters by status', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      const queuedId = await repo.enqueueForSystem(`${PREFIX}queued-system`)
-      const failedId = await repo.enqueueForSystem(`${PREFIX}failed-system`)
-      await repo.markJobFailed(failedId, 'boom')
-
-      const result = await repo.findAll({ statuses: ['queued'] })
-      const ids = result.jobs.map(j => j.id)
-
-      expect(ids).toContain(queuedId)
-      expect(ids).not.toContain(failedId)
-    })
-
-    it('filters by system name search substring', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      const matchId = await repo.enqueueForSystem(`${PREFIX}searchable-system`)
-      const otherId = await repo.enqueueForSystem(`${PREFIX}other-system`)
-
-      const result = await repo.findAll({ search: 'searchable' })
-      const ids = result.jobs.map(j => j.id)
-
-      expect(ids).toContain(matchId)
-      expect(ids).not.toContain(otherId)
-    })
-
-    it('paginates with skip/limit and reports total', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      for (let i = 0; i < 3; i++) {
-        await repo.enqueueForSystem(`${PREFIX}limit-system-${i}`)
-      }
-
-      const result = await repo.findAll({ search: `${PREFIX}limit-system`, skip: 0, limit: 2 })
-      expect(result.jobs.length).toBeLessThanOrEqual(2)
-      expect(result.total).toBeGreaterThanOrEqual(3)
-    })
-  })
-
-  describe('[pin] markCancelled() and cancelPendingItems()', () => {
-    it('cancels a running job and skips its pending items', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      await session.run(`
-        CREATE (s:System {name: $systemName})
-        CREATE (a:Component {name: $componentName, version: '1.0.0', packageManager: 'npm', purl: $componentPurl})
-        CREATE (s)-[:USES]->(a)
-      `, {
-        systemName: `${PREFIX}cancel-system`,
-        componentName: `${PREFIX}cancel-component`,
-        componentPurl: `${PREFIX}pkg:cancel@1.0.0`
-      })
-
-      const jobId = await repo.enqueueForSystem(`${PREFIX}cancel-system`)
-      await session.run('MATCH (j:HealthRefreshJob {id: $id}) SET j.status = "running"', { id: jobId })
-
-      await repo.markCancelled(jobId)
-      await repo.cancelPendingItems(jobId)
-
-      const found = await repo.findById(jobId)
-      expect(found?.status).toBe('cancelled')
-      expect(found?.finishedAt).not.toBeNull()
-      expect(found?.items.every(item => item.status === 'skipped')).toBe(true)
-    })
-
-    it('does not cancel an already-completed job', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      const jobId = await repo.enqueueForSystem(`${PREFIX}already-done-system`)
-      await repo.markJobCompletedIfDone(jobId)
-
-      await repo.markCancelled(jobId)
-
-      const found = await repo.findById(jobId)
-      expect(found?.status).toBe('completed')
-    })
-  })
-
-  describe('[pin] getStatus()', () => {
-    it('returns the current status', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      const jobId = await repo.enqueueForSystem(`${PREFIX}status-system`)
-      await expect(repo.getStatus(jobId)).resolves.toBe('queued')
-    })
-
-    it('returns null for an unknown job', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      await expect(repo.getStatus(`${PREFIX}missing`)).resolves.toBeNull()
-    })
-  })
-
-  describe('[pin] delete()', () => {
-    it('removes the job and its items', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      await session.run(`
-        CREATE (s:System {name: $systemName})
-        CREATE (a:Component {name: $componentName, version: '1.0.0', packageManager: 'npm', purl: $componentPurl})
-        CREATE (s)-[:USES]->(a)
-      `, {
-        systemName: `${PREFIX}delete-system`,
-        componentName: `${PREFIX}delete-component`,
-        componentPurl: `${PREFIX}pkg:delete@1.0.0`
-      })
-      const jobId = await repo.enqueueForSystem(`${PREFIX}delete-system`)
-
-      await repo.delete(jobId)
-
-      await expect(repo.findById(jobId)).resolves.toBeNull()
-    })
-
-    it('is a no-op for an unknown job id', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      await expect(repo.delete(`${PREFIX}missing`)).resolves.toBeUndefined()
     })
   })
 })

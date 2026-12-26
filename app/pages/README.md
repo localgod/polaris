@@ -18,7 +18,7 @@ The landing page with:
 
 **File:** `technologies.vue`
 
-Displays all technologies from the Neo4j database with:
+Displays all technologies with:
 - **Summary statistics**: Total count and status breakdown
 - **Category filtering**: Filter technologies by category
 - **Technology cards** showing:
@@ -31,71 +31,10 @@ Displays all technologies from the Neo4j database with:
   - Last review date
 
 **Features:**
-- Real-time data from Neo4j
 - Loading and error states
 - Empty state with seeding instructions
 - Responsive grid layout
 - Color-coded status and risk indicators
-
-## API Endpoints
-
-All API endpoints use the `nuxt-neo4j` module's `useDriver()` composable for database access.
-
-### GET `/api/technologies`
-
-Returns all technologies with their details.
-
-**Implementation:**
-```typescript
-export default defineEventHandler(async () => {
-  const driver = useDriver() // Uses nuxt-neo4j module
-  const { records } = await driver.executeQuery(`
-    MATCH (t:Technology)
-    RETURN t
-  `)
-  // Process records...
-})
-```
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": [
-    {
-      "name": "React",
-      "type": "framework",
-      "vendor": "Meta",
-      "lastReviewed": "2025-10-01",
-      "stewardTeamName": "Frontend Platform",
-      "versions": ["18.2.0", "18.3.1"]
-    }
-  ],
-  "count": 10
-}
-```
-
-### GET `/api/db-status`
-
-Returns database connection status.
-
-**Implementation:**
-```typescript
-export default defineEventHandler(async () => {
-  const driver = useDriver() // Uses nuxt-neo4j module
-  await driver.verifyConnectivity()
-  const { records } = await driver.executeQuery('RETURN 1 as status')
-  // Return status...
-})
-```
-
-**Response:**
-```json
-{
-  "status": "online",
-  "message": "Database connection successful"
-}
-```
 
 ## Adding New Pages
 

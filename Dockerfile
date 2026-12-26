@@ -9,11 +9,6 @@ RUN npm ci
 
 COPY . .
 
-# Build args supply Neo4j connection so nuxt-neo4j module doesn't throw at build time.
-# These values are overridden at runtime via the container's env_file.
-ARG NEO4J_URI=bolt://neo4j:7687
-ARG NEO4J_USERNAME=neo4j
-ARG NEO4J_PASSWORD=placeholder
 ARG APP_VERSION=dev
 
 ENV APP_VERSION=$APP_VERSION
@@ -40,7 +35,8 @@ RUN CDXGEN_VERSION=$(node -p "require('/tmp/package-lock.json').packages['node_m
 
 # ---
 
-# The migration scripts only need tsx and neo4j-driver, again at the lockfile's versions.
+# The migration scripts only need these packages, again at the lockfile's versions.
+# neo4j-driver is for copying the data out of Neo4j (ADR-0009).
 FROM node:24-alpine AS migrator-deps
 
 WORKDIR /deps
@@ -48,10 +44,9 @@ WORKDIR /deps
 COPY package-lock.json /tmp/package-lock.json
 
 RUN LOCK=/tmp/package-lock.json \
-  && TSX_VERSION=$(node -p "require('$LOCK').packages['node_modules/tsx'].version") \
-  && NEO4J_VERSION=$(node -p "require('$LOCK').packages['node_modules/neo4j-driver'].version") \
+  && PACKAGES=$(node -p "['tsx', 'drizzle-orm', 'postgres', 'neo4j-driver'].map(name => name + '@' + require('$LOCK').packages['node_modules/' + name].version).join(' ')") \
   && echo '{"private":true}' > package.json \
-  && npm install --omit=dev --ignore-scripts --no-audit --no-fund "tsx@${TSX_VERSION}" "neo4j-driver@${NEO4J_VERSION}" \
+  && npm install --omit=dev --ignore-scripts --no-audit --no-fund $PACKAGES \
   && npm cache clean --force
 
 # ---
@@ -69,9 +64,8 @@ COPY package.json ./
 COPY --from=runtime-deps /deps/node_modules ./node_modules
 
 COPY --from=builder /app/.output ./output
-# Cypher queries and JSON schemas are read at runtime via fs using process.cwd().
+# JSON schemas are read at runtime via fs using process.cwd().
 # process.cwd() is /app (WORKDIR), so copy files to match the expected paths.
-COPY --from=builder /app/server/database/queries ./server/database/queries
 COPY --from=builder /app/server/schemas ./server/schemas
 
 ENV NODE_ENV=production
@@ -89,10 +83,13 @@ FROM node:24-alpine AS migrator
 
 WORKDIR /app
 
-# package.json is kept for its migrate:* / seed scripts (npm run migrate:up)
+# package.json is kept for its scripts: npm run db:migrate and npm run db:copy
 COPY package.json .npmrc ./
 COPY --from=migrator-deps /deps/node_modules ./node_modules
 
 COPY --from=builder /app/schema ./schema
+COPY --from=builder /app/server/database/schema ./server/database/schema
+COPY --from=builder /app/server/database/migrations ./server/database/migrations
+COPY --from=builder /app/server/utils/db.ts ./server/utils/db.ts
 
 ENV NODE_ENV=production

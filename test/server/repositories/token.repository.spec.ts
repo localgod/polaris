@@ -1,124 +1,107 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { teamMembers, teams, users } from '../../../server/database/schema'
 import { TokenRepository } from '../../../server/repositories/token.repository'
-import { getTestContext, cleanupTestData, seed, type TestContext } from '../../fixtures/neo4j-test-helper'
-import type { Session } from 'neo4j-driver'
+import { getPgTestContext, truncateAll, type PgTestContext } from '../../fixtures/pg-test-helper'
 
-const PREFIX = 'test_token_repo_'
-let ctx: TestContext
+let ctx: PgTestContext
 let repo: TokenRepository
-let session: Session
 
-beforeAll(async () => { ctx = await getTestContext() })
-afterAll(async () => { if (ctx.neo4jAvailable) await cleanupTestData(ctx.driver, { prefix: PREFIX }) })
-
-beforeEach(async () => {
-  if (!ctx.neo4jAvailable) return
-  await cleanupTestData(ctx.driver, { prefix: PREFIX })
-  repo = new TokenRepository(ctx.driver)
-  session = ctx.driver.session()
-
-  await seed(ctx.driver, `
-    CREATE (:User { id: $id, email: $email, role: 'user', provider: 'github', name: 'Token Test User' })
-  `, { id: `${PREFIX}user`, email: `${PREFIX}user@test.com` })
+beforeAll(async () => {
+  ctx = await getPgTestContext()
+  repo = new TokenRepository(ctx.db)
+})
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-afterEach(async () => { if (session) await session.close() })
+const token = (id: string, overrides: Partial<Parameters<TokenRepository['create']>[0]> = {}) => repo.create({
+  id,
+  tokenHash: `hash-${id}`,
+  createdBy: 'owner',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  expiresAt: '2026-02-01T00:00:00.000Z',
+  description: null,
+  type: 'user',
+  ...overrides
+})
+
+beforeEach(async () => {
+  if (!ctx.available) return
+  await ctx.db.insert(users).values([
+    { id: 'owner', email: 'owner@example.com', provider: 'github' },
+    { id: 'other', email: 'other@example.com', provider: 'github' }
+  ])
+})
 
 describe('TokenRepository', () => {
   describe('[pin] create()', () => {
-    it('should create a token and return it', async () => {
-      if (!ctx.neo4jAvailable) return
-      const token = await repo.create({
-        id: `${PREFIX}token-1`,
-        tokenHash: `${PREFIX}hash123`,
-        createdBy: `${PREFIX}user`,
-        createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 86400000).toISOString(),
-        description: 'Test token'
+    it('returns the stored token with ISO timestamps', async () => {
+      expect(await token('t1', { description: 'CI', type: 'ci-cd' })).toEqual({
+        id: 't1',
+        tokenHash: 'hash-t1',
+        createdBy: 'owner',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        expiresAt: '2026-02-01T00:00:00.000Z',
+        revoked: false,
+        description: 'CI',
+        type: 'ci-cd'
       })
+    })
 
-      expect(token).toBeDefined()
-      expect(token.id).toBe(`${PREFIX}token-1`)
-      expect(token.tokenHash).toBe(`${PREFIX}hash123`)
+    it('fails when the owner does not exist', async () => {
+      await expect(token('t1', { createdBy: 'nobody' })).rejects.toThrow()
     })
   })
 
   describe('[pin] findByHash()', () => {
-    it('should return null for non-existent hash', async () => {
-      if (!ctx.neo4jAvailable) return
-      expect(await repo.findByHash(`${PREFIX}nonexistent`)).toBeNull()
+    it('returns the token with its owner and their teams', async () => {
+      await token('t1')
+      const [team] = await ctx.db.insert(teams).values({ name: 'Platform', email: 'p@example.com' }).returning()
+      await ctx.db.insert(teamMembers).values({ userId: 'owner', teamId: team!.id })
+
+      const found = await repo.findByHash('hash-t1')
+
+      expect(found!.token.id).toBe('t1')
+      expect(found!.user).toEqual({
+        id: 'owner', email: 'owner@example.com', role: 'user', orgAdmin: false,
+        teams: [{ name: 'Platform', email: 'p@example.com' }]
+      })
     })
 
-    it('should return token with user data', async () => {
-      if (!ctx.neo4jAvailable) return
-      await repo.create({
-        id: `${PREFIX}token-find`,
-        tokenHash: `${PREFIX}findhash`,
-        createdBy: `${PREFIX}user`,
-        createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 86400000).toISOString(),
-        description: null
-      })
-
-      const result = await repo.findByHash(`${PREFIX}findhash`)
-
-      expect(result).not.toBeNull()
-      expect(result!.token.tokenHash).toBe(`${PREFIX}findhash`)
-      expect(result!.user.id).toBe(`${PREFIX}user`)
+    it('returns null for an unknown hash', async () => {
+      expect(await repo.findByHash('nope')).toBeNull()
     })
   })
 
   describe('[contract] revoke()', () => {
-    it('should revoke a token when userId matches owner', async () => {
-      if (!ctx.neo4jAvailable) return
-      await repo.create({
-        id: `${PREFIX}token-revoke`,
-        tokenHash: `${PREFIX}revokehash`,
-        createdBy: `${PREFIX}user`,
-        createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 86400000).toISOString(),
-        description: null
-      })
+    it('revokes a token for its owner, after which it no longer authenticates', async () => {
+      await token('t1')
 
-      const revoked = await repo.revoke(`${PREFIX}token-revoke`, `${PREFIX}user`)
-
-      expect(revoked).toBe(true)
+      expect(await repo.revoke('t1', 'owner')).toBe(true)
+      expect(await repo.findByHash('hash-t1')).toBeNull()
+      expect(await repo.countActive('owner')).toBe(0)
     })
 
-    it('should return false when userId does not own the token', async () => {
-      if (!ctx.neo4jAvailable) return
-      await repo.create({
-        id: `${PREFIX}token-revoke-idor`,
-        tokenHash: `${PREFIX}revokehash-idor`,
-        createdBy: `${PREFIX}user`,
-        createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 86400000).toISOString(),
-        description: null
-      })
+    it('refuses to revoke a token that belongs to someone else', async () => {
+      await token('t1')
 
-      const revoked = await repo.revoke(`${PREFIX}token-revoke-idor`, `${PREFIX}other-user`)
-
-      expect(revoked).toBe(false)
+      expect(await repo.revoke('t1', 'other')).toBe(false)
+      expect(await repo.findByHash('hash-t1')).not.toBeNull()
     })
   })
 
   describe('[pin] listByUser()', () => {
-    it('should return tokens for a user', async () => {
-      if (!ctx.neo4jAvailable) return
-      await repo.create({
-        id: `${PREFIX}token-a`, tokenHash: `${PREFIX}hash-a`,
-        createdBy: `${PREFIX}user`, createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 86400000).toISOString(), description: null
-      })
-      await repo.create({
-        id: `${PREFIX}token-b`, tokenHash: `${PREFIX}hash-b`,
-        createdBy: `${PREFIX}user`, createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 86400000).toISOString(), description: null
-      })
+    it("lists only that user's tokens, newest first and without hashes", async () => {
+      await token('old', { createdAt: '2026-01-01T00:00:00.000Z' })
+      await token('new', { createdAt: '2026-01-02T00:00:00.000Z' })
+      await token('theirs', { createdBy: 'other' })
 
-      const tokens = await repo.listByUser(`${PREFIX}user`)
+      const tokens = await repo.listByUser('owner')
 
-      expect(tokens.length).toBeGreaterThanOrEqual(2)
+      expect(tokens.map(t => t.id)).toEqual(['new', 'old'])
+      expect(tokens[0]).not.toHaveProperty('tokenHash')
     })
   })
 })

@@ -1,7 +1,7 @@
 {
   "name": "polaris",
   "version": "0.6.235",
-  "description": "Enterprise technology catalog built with Nuxt 4 and Neo4j graph database",
+  "description": "Enterprise technology catalog built with Nuxt 4 and PostgreSQL",
   "type": "module",
   "private": true,
   "author": "Johannes Skov Frandsen",
@@ -16,7 +16,7 @@
   "homepage": "https://github.com/localgod/polaris#readme",
   "keywords": [
     "nuxt",
-    "neo4j",
+    "postgresql",
     "graph-database",
     "technology-catalog",
     "enterprise",
@@ -73,7 +73,7 @@
     "schema:dump": "tsx schema/scripts/dump-schema.ts",
     "docs:api": "tsx server/scripts/generate-openapi.ts",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate",
+    "db:migrate": "tsx schema/scripts/db-migrate.ts",
     "db:copy": "tsx schema/scripts/neo4j-to-postgres.ts"
   },
   "dependencies": {
@@ -88,7 +88,6 @@
     "mermaid": "^13.0.0",
     "next-auth": "4.22.5",
     "nuxt": "4.7.1",
-    "nuxt-neo4j": "^0.0.4",
     "pino": "^10.4.0",
     "postgres": "^4.3.0",
     "semver": "^7.8.6",
@@ -123,6 +122,7 @@
     "happy-dom": "^21.0.4",
     "lefthook": "^2.3.3",
     "markdownlint-cli": "^0.50.1",
+    "neo4j-driver": "^5.28.3",
     "nyc": "^18.0.0",
     "patch-package": "^8.0.1",
     "swagger-jsdoc": "^6.3.0",

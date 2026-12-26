@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Polaris API",
-    "version": "0.6.186",
+    "version": "0.6.235",
     "description": "# Polaris Technology Catalog API\n\nThe Polaris API provides programmatic access to the technology catalog, enabling automation, integration, and custom tooling.\n\n## Key Features\n\n- **RESTful Design** - Resource-based URLs with proper HTTP methods\n- **Comprehensive Coverage** - Systems, Teams, Technologies, Components, Policies, and more\n- **Developer-Friendly** - Clear error messages and consistent response structure\n\n## Authentication\n\nMost endpoints require authentication using session-based authentication integrated with the web application.\n\n**Authorization Levels:**\n- **Public** - No authentication required\n- **Authenticated** - Valid user session required  \n- **Team Member** - User must belong to a team\n- **Team Owner** - User must belong to team that owns the resource\n- **Superuser** - User must have superuser role\n\n## Response Format\n\nAll successful responses follow this structure:\n```json\n{\n  \"success\": true,\n  \"data\": [...],\n  \"count\": 10\n}\n```\n\nAll errors follow this structure:\n```json\n{\n  \"statusCode\": 404,\n  \"message\": \"Resource 'example' not found\"\n}\n```\n\n## Richardson Maturity Model\n\nThis API implements **RMM Level 2** with proper use of HTTP methods and status codes.",
     "license": {
       "name": "MIT",
@@ -967,57 +967,6 @@
             "items": {
               "type": "string"
             }
-          },
-          "approvals": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/TechnologyApproval"
-            }
-          }
-        }
-      },
-      "TechnologyApproval": {
-        "type": "object",
-        "properties": {
-          "team": {
-            "type": "string"
-          },
-          "time": {
-            "type": "string",
-            "enum": [
-              "tolerate",
-              "invest",
-              "migrate",
-              "eliminate"
-            ]
-          },
-          "environment": {
-            "type": "string",
-            "nullable": true,
-            "enum": [
-              "dev",
-              "test",
-              "staging",
-              "prod"
-            ]
-          },
-          "approvedAt": {
-            "type": "string"
-          },
-          "deprecatedAt": {
-            "type": "string"
-          },
-          "eolDate": {
-            "type": "string"
-          },
-          "migrationTarget": {
-            "type": "string"
-          },
-          "notes": {
-            "type": "string"
-          },
-          "approvedBy": {
-            "type": "string"
           }
         }
       },
@@ -4292,8 +4241,8 @@
         "tags": [
           "Teams"
         ],
-        "summary": "Get team approvals",
-        "description": "Retrieves all technology-level approvals for a specific team, with TIME framework values.\n",
+        "summary": "[Deprecated] Get team approvals",
+        "description": "**This endpoint is deprecated and no longer returns data.**\n\nTeam-level TIME approvals have been replaced by organization-level TechnologyPolicy.\nUse `GET /api/teams/{name}/usage` to see how a team's technologies are governed.\n\nSee ADR-0008 and ADR-0009 for the rationale.\n",
         "parameters": [
           {
             "in": "path",
@@ -4306,56 +4255,8 @@
           }
         ],
         "responses": {
-          "200": {
-            "description": "Team approvals retrieved successfully",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "success": {
-                      "type": "boolean"
-                    },
-                    "data": {
-                      "type": "object",
-                      "properties": {
-                        "team": {
-                          "type": "string"
-                        },
-                        "technologyApprovals": {
-                          "type": "array",
-                          "items": {
-                            "type": "object"
-                          }
-                        }
-                      }
-                    }
-                  }
-                },
-                "example": {
-                  "success": true,
-                  "data": {
-                    "team": "frontend-team",
-                    "technologyApprovals": [
-                      {
-                        "technology": "react",
-                        "type": "framework",
-                        "time": "invest",
-                        "approvedAt": "2024-01-15T10:00:00Z",
-                        "approvedBy": "architecture-team",
-                        "notes": "Approved for all new projects"
-                      }
-                    ]
-                  }
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Team name is required"
-          },
-          "404": {
-            "description": "Team not found"
+          "410": {
+            "description": "Gone — team-level approvals replaced by org-level TechnologyPolicy"
           }
         }
       }

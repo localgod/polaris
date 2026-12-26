@@ -1,19 +1,6 @@
-import { BaseRepository } from './base.repository'
-import type { Record as Neo4jRecord } from 'neo4j-driver'
-import neo4j from 'neo4j-driver'
-import { buildOrderByClause, type SortConfig } from '../utils/sorting'
-import { loadQuery, loadQueryWithAudit, injectWhereConditions, injectOrderBy } from '../utils/query-loader'
-
-const auditLogSortConfig: SortConfig = {
-  allowedFields: {
-    operation: 'a.operation',
-    entityType: 'a.entityType',
-    entityLabel: 'a.entityLabel',
-    userId: 'a.userId',
-    timestamp: 'a.timestamp'
-  },
-  defaultOrderBy: 'a.timestamp DESC'
-}
+import { and, desc, eq, type SQL } from 'drizzle-orm'
+import { auditLogs, users } from '../database/schema'
+import { orderByFrom, BaseRepository } from './base.repository'
 
 export interface AuditLog {
   id: string
@@ -45,120 +32,44 @@ export interface AuditLogFilters {
   sortOrder?: 'asc' | 'desc'
 }
 
+
+
+const sortable = {
+  operation: auditLogs.operation,
+  entityType: auditLogs.entityType,
+  entityLabel: auditLogs.entityLabel,
+  userId: auditLogs.userId,
+  timestamp: auditLogs.timestamp
+}
+
 export class AuditLogRepository extends BaseRepository {
-  /**
-   * Find all audit logs with optional filters
-   */
   async findAll(filters: AuditLogFilters = {}): Promise<AuditLog[]> {
-    const limit = Math.floor(filters.limit || 100)
-    const offset = Math.floor(filters.offset || 0)
-    
-    const whereClauses: string[] = []
-    const params: Record<string, unknown> = { limit: neo4j.int(limit), offset: neo4j.int(offset) }
-    
-    if (filters.entityType) {
-      whereClauses.push('a.entityType = $entityType')
-      params.entityType = filters.entityType
-    }
-    
-    if (filters.operation) {
-      whereClauses.push('a.operation = $operation')
-      params.operation = filters.operation
-    }
-    
-    if (filters.userId) {
-      whereClauses.push('a.userId = $userId')
-      params.userId = filters.userId
-    }
-    
-    const orderBy = buildOrderByClause({ sortBy: filters.sortBy, sortOrder: filters.sortOrder }, auditLogSortConfig)
-    let query = await loadQuery('audit-logs/find-all.cypher')
-    query = injectWhereConditions(query, whereClauses)
-    query = injectOrderBy(query, orderBy)
+    const rows = await this.db.select({ log: auditLogs, userName: users.name }).from(auditLogs)
+      .leftJoin(users, eq(users.id, auditLogs.userId))
+      .where(matching(filters))
+      .orderBy(orderByFrom(filters, sortable, desc(auditLogs.timestamp)), desc(auditLogs.timestamp), auditLogs.id)
+      .limit(Math.floor(filters.limit || 100))
+      .offset(Math.floor(filters.offset || 0))
 
-    const { records } = await this.executeQuery(query, params)
-    return records.map(record => this.mapToAuditLog(record))
+    return rows.map(({ log: { metadata: _metadata, relatedTeamId: _team, ...log }, userName }) => ({
+      ...log, timestamp: log.timestamp.toISOString(), userName
+    }))
   }
 
-  /**
-   * Count audit logs with optional filters
-   */
   async count(filters: AuditLogFilters = {}): Promise<number> {
-    const whereClauses: string[] = []
-    const params: Record<string, unknown> = {}
-    
-    if (filters.entityType) {
-      whereClauses.push('a.entityType = $entityType')
-      params.entityType = filters.entityType
-    }
-    
-    if (filters.operation) {
-      whereClauses.push('a.operation = $operation')
-      params.operation = filters.operation
-    }
-    
-    if (filters.userId) {
-      whereClauses.push('a.userId = $userId')
-      params.userId = filters.userId
-    }
-    
-    let query = await loadQuery('audit-logs/count.cypher')
-    query = injectWhereConditions(query, whereClauses)
-
-    const { records } = await this.executeQuery(query, params)
-    return records[0]?.get('count')?.toNumber() || 0
+    return await this.db.$count(auditLogs, matching(filters))
   }
 
-  /**
-   * Get distinct entity types for filtering
-   */
   async getEntityTypes(): Promise<string[]> {
-    const query = await loadQuery('audit-logs/get-entity-types.cypher')
-    const { records } = await this.executeQuery(query)
-    return records.map(r => r.get('entityType')).filter(Boolean)
+    const rows = await this.db.selectDistinct({ value: auditLogs.entityType }).from(auditLogs).orderBy(auditLogs.entityType)
+    return rows.map(row => row.value)
   }
 
-  /**
-   * Get distinct operations for filtering
-   */
   async getOperations(): Promise<string[]> {
-    const query = await loadQuery('audit-logs/get-operations.cypher')
-    const { records } = await this.executeQuery(query)
-    return records.map(r => r.get('operation')).filter(Boolean)
+    const rows = await this.db.selectDistinct({ value: auditLogs.operation }).from(auditLogs).orderBy(auditLogs.operation)
+    return rows.map(row => row.value)
   }
 
-  private mapToAuditLog(record: Neo4jRecord): AuditLog {
-    const a = record.get('a')
-    // changes is stored as a JSON string (Neo4j does not support nested maps as properties)
-    let changes: Record<string, { before: unknown; after: unknown }> | null = null
-    const raw = a.properties.changes
-    if (typeof raw === 'string' && raw.length > 0) {
-      try { changes = JSON.parse(raw) } catch { changes = null }
-    }
-    return {
-      id: a.properties.id,
-      timestamp: a.properties.timestamp?.toString() || '',
-      operation: a.properties.operation || '',
-      entityType: a.properties.entityType || '',
-      entityId: a.properties.entityId || '',
-      entityLabel: a.properties.entityLabel || null,
-      previousStatus: a.properties.previousStatus || null,
-      newStatus: a.properties.newStatus || null,
-      changedFields: a.properties.changedFields || [],
-      changes,
-      reason: a.properties.reason || null,
-      source: a.properties.source || '',
-      userId: a.properties.userId || null,
-      userName: record.get('performerName') || null,
-      realUserId: a.properties.realUserId || null,
-      correlationId: a.properties.correlationId || null,
-      requestId: a.properties.requestId || null
-    }
-  }
-
-  /**
-   * Create an audit log entry (standalone, not linked to a graph entity)
-   */
   async create(params: {
     operation: string
     entityType: string
@@ -173,19 +84,14 @@ export class AuditLogRepository extends BaseRepository {
     correlationId?: string | null
     requestId?: string | null
   }): Promise<void> {
-    await this.executeQuery(await loadQueryWithAudit('audit-logs/create.cypher'), {
-      operation: params.operation,
-      entityType: params.entityType,
-      entityId: params.entityId,
-      entityLabel: params.entityLabel,
-      changedFields: params.changedFields || [],
-      changes: params.changes ? JSON.stringify(params.changes) : null,
-      reason: params.reason ?? null,
-      source: params.source || 'API',
-      userId: params.userId,
-      realUserId: params.realUserId ?? null,
-      correlationId: params.correlationId ?? null,
-      requestId: params.requestId ?? null
-    })
+    await this.db.insert(auditLogs).values({ ...params, source: params.source || 'API' })
   }
+}
+
+function matching(filters: AuditLogFilters): SQL | undefined {
+  return and(
+    filters.entityType ? eq(auditLogs.entityType, filters.entityType) : undefined,
+    filters.operation ? eq(auditLogs.operation, filters.operation) : undefined,
+    filters.userId ? eq(auditLogs.userId, filters.userId) : undefined
+  )
 }

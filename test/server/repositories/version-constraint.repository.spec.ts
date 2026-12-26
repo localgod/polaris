@@ -1,201 +1,128 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { auditLogs, versionConstraints } from '../../../server/database/schema'
 import { VersionConstraintRepository } from '../../../server/repositories/version-constraint.repository'
-import { getTestContext, cleanupTestData, seed, type TestContext } from '../../fixtures/neo4j-test-helper'
-import type { Session } from 'neo4j-driver'
+import { factories } from '../../fixtures/pg-factories'
+import { getPgTestContext, truncateAll, type PgTestContext } from '../../fixtures/pg-test-helper'
 
-const PREFIX = 'test_vc_repo_'
-let ctx: TestContext
+let ctx: PgTestContext
 let repo: VersionConstraintRepository
-let session: Session
+const add = factories(() => ctx.db)
 
-beforeAll(async () => { ctx = await getTestContext() })
-afterAll(async () => { if (ctx.neo4jAvailable) await cleanupTestData(ctx.driver, { prefix: PREFIX }) })
-
-beforeEach(async () => {
-  if (!ctx.neo4jAvailable) return
-  await cleanupTestData(ctx.driver, { prefix: PREFIX })
-  repo = new VersionConstraintRepository(ctx.driver)
-  session = ctx.driver.session()
+beforeAll(async () => {
+  ctx = await getPgTestContext()
+  repo = new VersionConstraintRepository(ctx.db)
+})
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-afterEach(async () => { if (session) await session.close() })
+const create = (values: Partial<Parameters<VersionConstraintRepository['create']>[0]> = {}) =>
+  repo.create({ name: 'vue-3', severity: 'warning', scope: 'organization', versionRange: '>=3', userId: 'u', ...values })
+
+beforeEach(async () => {
+  if (!ctx.available) return
+  await add.team('Web')
+  await add.team('Data')
+  await add.technology('Vue')
+})
 
 describe('VersionConstraintRepository', () => {
-  describe('[pin] findAll()', () => {
-    it('should return constraints', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:VersionConstraint {
-          name: $name, severity: 'warning',
-          status: 'active', scope: 'organization', versionRange: '>=18.0.0'
-        })
-      `, { name: `${PREFIX}test-vc` })
+  describe('[contract] create()', () => {
+    it('applies an organization constraint to every team', async () => {
+      const { constraint, relationshipsCreated } = await create({ governsTechnology: 'Vue', description: ' Upgrade ' })
 
-      const { data } = await repo.findAll()
-      const test = data.filter(c => c.name.startsWith(PREFIX))
-
-      expect(test.length).toBeGreaterThanOrEqual(1)
-      expect(test[0].name).toBe(`${PREFIX}test-vc`)
-    })
-  })
-
-  describe('[pin] findByName()', () => {
-    it('should return null for non-existent constraint', async () => {
-      if (!ctx.neo4jAvailable) return
-      expect(await repo.findByName(`${PREFIX}nonexistent`)).toBeNull()
-    })
-
-    it('should return constraint with details', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:VersionConstraint {
-          name: $name, description: 'Test description',
-          severity: 'error', status: 'active', scope: 'organization',
-          versionRange: '>=1.0.0'
-        })
-      `, { name: `${PREFIX}detail-vc` })
-
-      const vc = await repo.findByName(`${PREFIX}detail-vc`)
-
-      expect(vc).not.toBeNull()
-      expect(vc!.name).toBe(`${PREFIX}detail-vc`)
-      expect(vc!.description).toBe('Test description')
-      expect(vc!.severity).toBe('error')
-    })
-  })
-
-  describe('[pin] exists()', () => {
-    it('should return false for non-existent constraint', async () => {
-      if (!ctx.neo4jAvailable) return
-      expect(await repo.exists(`${PREFIX}nonexistent`)).toBe(false)
-    })
-
-    it('should return true for existing constraint', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:VersionConstraint { name: $name, severity: 'info', status: 'draft', versionRange: '>=1.0.0' })
-      `, { name: `${PREFIX}exists` })
-
-      expect(await repo.exists(`${PREFIX}exists`)).toBe(true)
-    })
-  })
-
-  describe('[pin] delete()', () => {
-    it('should delete a constraint and its relationships', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (vc:VersionConstraint { name: $name, severity: 'info', status: 'draft', versionRange: '>=1.0.0' })
-        CREATE (t:Team { name: $team })
-        CREATE (t)-[:SUBJECT_TO]->(vc)
-      `, { name: `${PREFIX}to-delete`, team: `${PREFIX}team` })
-
-      expect(await repo.exists(`${PREFIX}to-delete`)).toBe(true)
-      await repo.delete(`${PREFIX}to-delete`, 'test-user')
-      expect(await repo.exists(`${PREFIX}to-delete`)).toBe(false)
-    })
-  })
-
-  describe('[pin] getCreator()', () => {
-    it('should return null when creator is missing', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:VersionConstraint { name: $name, severity: 'warning', status: 'active', versionRange: '>=1.0.0' })
-      `, { name: `${PREFIX}no-creator` })
-
-      await expect(repo.getCreator(`${PREFIX}no-creator`)).resolves.toBeNull()
-    })
-
-    it('should return creator id when present', async () => {
-      if (!ctx.neo4jAvailable) return
-      await repo.create({
-        name: `${PREFIX}creator-vc`,
-        severity: 'warning',
-        versionRange: '>=1.0.0',
-        userId: 'creator-user',
+      expect(relationshipsCreated).toBe(3)
+      expect(constraint).toEqual({
+        name: 'vue-3', description: 'Upgrade', severity: 'warning', scope: 'organization', subjectTeam: null, versionRange: '>=3',
+        status: 'active', subjectTeams: ['Data', 'Web'], governedTechnologies: ['Vue'], technologyCount: 1
       })
+    })
 
-      await expect(repo.getCreator(`${PREFIX}creator-vc`)).resolves.toBe('creator-user')
+    it('applies a team constraint to that team, and can start as a draft', async () => {
+      const { constraint } = await create({ scope: 'team', subjectTeam: 'Web', status: 'draft' })
+      expect(constraint).toMatchObject({ status: 'draft', subjectTeams: ['Web'], governedTechnologies: [] })
     })
   })
 
-  describe('[contract] findViolations()', () => {
-    it('should return violations and support directOnly/depScope filters', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (team:Team { name: $team })
-        CREATE (sys:System { name: $sys })
-        CREATE (compDirect:Component { name: $comp1, version: '1.0.0' })
-        CREATE (compTransitive:Component { name: $comp2, version: '2.0.0' })
-        CREATE (tech:Technology { name: $tech, type: 'library' })
-        CREATE (vc:VersionConstraint { name: $vc, severity: 'critical', status: 'active', versionRange: '>=3.0.0' })
-        CREATE (team)-[:OWNS]->(sys)
-        CREATE (sys)-[:USES { isDirect: true, scope: 'runtime' }]->(compDirect)
-        CREATE (sys)-[:USES { isDirect: false, scope: 'dev' }]->(compTransitive)
-        CREATE (compDirect)-[:IS_VERSION_OF]->(tech)
-        CREATE (compTransitive)-[:IS_VERSION_OF]->(tech)
-        CREATE (team)-[:SUBJECT_TO]->(vc)
-        CREATE (vc)-[:GOVERNS]->(tech)
-      `, {
-        team: `${PREFIX}team`,
-        sys: `${PREFIX}system`,
-        comp1: `${PREFIX}comp-direct`,
-        comp2: `${PREFIX}comp-transitive`,
-        tech: `${PREFIX}tech`,
-        vc: `${PREFIX}vc-filter`,
-      })
+  describe('[contract] updateStatus()', () => {
+    it('changes the status, returns the previous one, and audits it', async () => {
+      await create()
+      const result = await repo.updateStatus('vue-3', { status: 'draft', reason: ' later ' }, 'admin')
 
-      const all = await repo.findViolations({ team: `${PREFIX}team` })
-      const directOnly = await repo.findViolations({ team: `${PREFIX}team`, directOnly: true })
-      const runtimeOnly = await repo.findViolations({ team: `${PREFIX}team`, depScope: 'runtime' })
+      expect(result).toMatchObject({ previousStatus: 'active', constraint: { status: 'draft' } })
+      expect((await repo.updateStatus('vue-3', { status: 'active' })).constraint.status).toBe('active')
+      expect(await ctx.db.select().from(auditLogs).orderBy(auditLogs.timestamp)).toMatchObject([
+        { operation: 'CREATE' },
+        { operation: 'DEACTIVATE', previousStatus: 'active', newStatus: 'draft', reason: 'later', userId: 'admin' },
+        { operation: 'ACTIVATE', userId: 'anonymous' }
+      ])
+    })
 
-      expect(all.length).toBeGreaterThanOrEqual(2)
-      expect(directOnly.some(v => v.component === `${PREFIX}comp-direct`)).toBe(true)
-      expect(directOnly.some(v => v.component === `${PREFIX}comp-transitive`)).toBe(false)
-      expect(runtimeOnly.every(v => v.component === `${PREFIX}comp-direct`)).toBe(true)
+    it('fails for an unknown constraint', async () => {
+      await expect(repo.updateStatus('ghost', { status: 'draft' })).rejects.toMatchObject({ statusCode: 404 })
     })
   })
 
   describe('[contract] update()', () => {
-    it('should update fields and relink scope/governs relationships', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Team { name: $subjectTeam })
-        CREATE (:Team { name: $otherTeam })
-        CREATE (:Technology { name: $tech })
-      `, {
-        subjectTeam: `${PREFIX}subject`,
-        otherTeam: `${PREFIX}other`,
-        tech: `${PREFIX}tech`,
+    it('updates the given fields and replaces teams and technologies', async () => {
+      await create({ description: 'Keep' })
+      const updated = await repo.update('vue-3', {
+        severity: 'error', scope: 'team', subjectTeam: 'Web', governsTechnology: 'Vue', userId: 'u'
       })
-
-      await repo.create({
-        name: `${PREFIX}to-update`,
-        severity: 'warning',
-        scope: 'organization',
-        versionRange: '>=1.0.0',
-        userId: 'test-user',
+      expect(updated).toMatchObject({
+        description: 'Keep', severity: 'error', versionRange: '>=3', subjectTeams: ['Web'], governedTechnologies: ['Vue']
       })
+      expect(await repo.update('vue-3', { governsTechnology: null, description: '', userId: 'u' }))
+        .toMatchObject({ description: null, subjectTeams: ['Web'], governedTechnologies: [] })
+    })
+  })
 
-      const updated = await repo.update(`${PREFIX}to-update`, {
-        description: 'updated desc',
-        severity: 'error',
-        scope: 'team',
-        subjectTeam: `${PREFIX}subject`,
-        versionRange: '>=2.0.0',
-        governsTechnology: `${PREFIX}tech`,
-        userId: 'test-user',
+  describe('[contract] findViolations()', () => {
+    it('returns direct and scoped use by teams the constraint applies to', async () => {
+      await add.system('Shop', 'Web')
+      await add.system('Lake', 'Data')
+      await add.component('vue', { technology: 'Vue', usedBy: { Shop: { scope: 'runtime' }, Lake: { scope: 'runtime' } } })
+      await add.component('vue', { version: '2.0.0', technology: 'Vue', usedBy: { Shop: { scope: 'dev', isDirect: false } } })
+      await create({ scope: 'team', subjectTeam: 'Web', governsTechnology: 'Vue' })
+      await create({ name: 'inactive', status: 'draft', governsTechnology: 'Vue' })
+      const versions = async (filters: Parameters<VersionConstraintRepository['findViolations']>[0]) =>
+        (await repo.findViolations(filters)).map(row => `${row.system} ${row.componentVersion}`)
+
+      expect(await versions({})).toEqual(['Shop 1.0.0', 'Shop 2.0.0'])
+      expect(await versions({ directOnly: true })).toEqual(['Shop 1.0.0'])
+      expect(await versions({ depScope: 'dev' })).toEqual(['Shop 2.0.0'])
+      expect(await versions({ team: 'Data' })).toEqual([])
+      expect(await versions({ severity: 'warning', team: 'Web', technology: 'Vue', system: 'Shop' })).toHaveLength(2)
+      expect((await repo.findViolations({ directOnly: true }))[0]).toMatchObject({
+        team: 'Web', component: 'vue', componentPurl: 'pkg:npm/vue@1.0.0', technology: 'Vue', waiver: null,
+        constraint: { name: 'vue-3', severity: 'warning', versionRange: '>=3' }
       })
+    })
+  })
 
-      expect(updated.severity).toBe('error')
-      expect(updated.scope).toBe('team')
-      expect(updated.versionRange).toBe('>=2.0.0')
-      expect(updated.governedTechnologies).toContain(`${PREFIX}tech`)
+  describe('[pin] reads and delete()', () => {
+    it('lists by severity, then name, and filters', async () => {
+      await create({ name: 'b' })
+      await create({ name: 'a' })
+      await create({ name: 'z', severity: 'critical', status: 'draft', scope: 'team', subjectTeam: 'Web' })
+      const names = async (filters = {}) => (await repo.findAll(filters)).data.map(row => row.name)
 
-      const subjectCount = await session.run(
-        `MATCH (:Team {name: $team})-[:SUBJECT_TO]->(:VersionConstraint {name: $name}) RETURN count(*) AS c`,
-        { team: `${PREFIX}subject`, name: `${PREFIX}to-update` }
-      )
-      expect(subjectCount.records[0]!.get('c').toNumber()).toBe(1)
+      expect(await names()).toEqual(['z', 'a', 'b'])
+      expect(await names({ sortBy: 'name', sortOrder: 'desc' })).toEqual(['z', 'b', 'a'])
+      expect(await names({ status: 'draft', scope: 'team', search: 'Z' })).toEqual(['z'])
+      expect((await repo.findAll({ limit: 1 })).total).toBe(3)
+    })
+
+    it('deletes a constraint', async () => {
+      await create()
+      expect(await repo.getCreator('vue-3')).toBe('u')
+      await repo.delete('vue-3', 'u')
+      expect(await repo.exists('vue-3')).toBe(false)
+      expect(await repo.findByName('vue-3')).toBeNull()
+      expect(await repo.getCreator('vue-3')).toBeNull()
+      expect(await ctx.db.$count(versionConstraints)).toBe(0)
     })
   })
 })

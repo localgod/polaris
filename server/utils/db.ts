@@ -22,10 +22,7 @@ export function createDbConnection(url: string, options: postgres.Options<Record
 let connection: DbConnection | undefined
 
 /**
- * The process-wide Postgres connection.
- *
- * Not used by the application yet: Neo4j stays the only live database until the
- * cutover described in ADR-0009, so a missing DATABASE_URL only matters here.
+ * The process-wide Postgres connection, opened on first use.
  */
 export function useDb(): Db {
   if (!connection) {

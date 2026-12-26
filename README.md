@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Node Version](https://img.shields.io/badge/node-%3E%3D24-brightgreen)](https://nodejs.org)
 
-An enterprise technology catalog built with Nuxt 4 and Neo4j graph database. Track technologies, versions, systems, teams, and policies in your organization with a graph-based data model.
+An enterprise technology catalog built with Nuxt 4 and PostgreSQL. Track technologies, versions, systems, teams, and policies in your organization.
 
 ## What is Polaris?
 
@@ -14,7 +14,7 @@ Polaris helps organizations manage their technology landscape by:
 - **System Inventory**: Map systems and their technology dependencies
 - **Team Ownership**: Link technologies and systems to responsible teams
 - **Policy Compliance**: Define and track governance policies
-- **Dependency Visualization**: Understand relationships through graph queries
+- **Dependency Visualization**: Understand how systems, components and technologies depend on each other
 - **Audit Trail**: Comprehensive tracking of all data changes for compliance and security
 
 ## Architecture
@@ -22,15 +22,15 @@ Polaris helps organizations manage their technology landscape by:
 This project follows a **3-layer architecture** pattern:
 
 - **Nuxt 4 Frontend**: Modern Vue 3 application with server-side rendering
-- **Neo4j Graph Database**: Stores relationships between technologies, systems, teams, and policies
-- **Standalone Migrations**: Database schema managed via CLI tools
+- **PostgreSQL**: Stores relationships between technologies, systems, teams, and policies
+- **Migrations**: Generated from the table definitions with Drizzle
 - **3-Layer API**: Endpoints → Services → Repositories for clean separation of concerns
 
 The server uses a consistent pattern across all 25 endpoints:
 - **Endpoints** (`server/api/`) - HTTP request/response handling
 - **Services** (`server/services/`) - Business logic and orchestration
 - **Repositories** (`server/repositories/`) - Data access and query execution
-- **Queries** (`server/database/queries/`) - Reusable Cypher query files
+- **Tables** (`server/database/schema/`) - Drizzle table definitions and migrations
 
 See `docs/architecture/service-layer-pattern.md` for detailed patterns.
 
@@ -47,10 +47,9 @@ polaris/
 │   ├── services/          # Business logic layer
 │   ├── repositories/      # Data access layer
 │   ├── utils/             # Server utilities and validators
-│   └── database/queries/  # Cypher query files
+│   └── database/          # Table definitions and migrations
 ├── schema/                # Database management
-│   ├── migrations/        # Cypher migration files
-│   ├── scripts/           # Migration CLI tools
+│   ├── scripts/           # Migration, seeding and data copy scripts
 │   └── fixtures/          # Test data
 ├── test/                  # Test files (layered testing strategy)
 │   ├── server/            # Backend unit tests
@@ -96,11 +95,14 @@ cd polaris
 # Install dependencies
 npm install
 
-# Start Neo4j (if not using dev container)
-cd .devcontainer && docker compose up -d neo4j && cd ..
+# Configure the environment
+cp .env.example .env
+
+# Start PostgreSQL (if not using dev container)
+cd .devcontainer && docker compose up -d postgres && cd ..
 
 # Run database migrations
-npm run migrate:up
+npm run db:migrate
 
 # Start development server
 npm run dev
@@ -112,19 +114,16 @@ Visit `http://localhost:3000` - the home page displays a real-time database stat
 
 ## Database Management
 
-The project uses Neo4j 5 Community Edition with a standalone migration system.
+The project uses PostgreSQL 17 with Drizzle ORM. Data from an older version, which used Neo4j, can be copied with `npm run db:copy` ([ADR-0009](docs/architecture/decisions/0009-migrate-to-postgresql.md)).
 
 ### Common Commands
 
 ```bash
-# Check migration status
-npm run migrate:status
-
 # Apply pending migrations
-npm run migrate:up
+npm run db:migrate
 
-# Create new migration
-npm run migrate:create <name>
+# Generate a migration after changing server/database/schema/
+npm run db:generate -- --name <name>
 
 # Seed database with sample data
 npm run seed
@@ -195,7 +194,7 @@ Run the specific script name shown in `package.json` to execute a task (for exam
 ### Development Environment
 
 The project supports multiple development environments:
-- **Dev Containers**: Fully configured environment with Neo4j
+- **Dev Containers**: Fully configured environment with PostgreSQL
 - **Local**: Manual setup with Docker Compose
 
 See [Dev Container README](.devcontainer/README.md) for details.
@@ -380,7 +379,7 @@ Polaris includes comprehensive in-app documentation powered by @nuxt/content:
 
 - **Getting Started**: Installation and setup guides
 - **Features**: TIME Framework, Team Approvals
-- **Architecture**: Graph Model, Schema Design
+- **Architecture**: Data Model
 - **API**: Endpoint documentation with examples
 
 Access the documentation at `/docs` when running the application, or browse the `content/` directory.
@@ -388,7 +387,7 @@ Access the documentation at `/docs` when running the application, or browse the 
 ## Technology Stack
 
 - **Frontend**: Nuxt 4, Vue 3, TypeScript, Tailwind CSS
-- **Database**: Neo4j 5 Community Edition (graph database)
+- **Database**: PostgreSQL 17 with Drizzle ORM
 - **Documentation**: @nuxt/content with Markdown
 - **Testing**: Vitest with Gherkin-style BDD
 - **Development**: Docker, Dev Containers
@@ -396,11 +395,11 @@ Access the documentation at `/docs` when running the application, or browse the 
 
 ## Key Features
 
-- **Graph-Based Data Model**: Leverage Neo4j's native graph capabilities for complex relationships
+- **Enforced Data Model**: The database itself enforces relationships and governance rules
 - **Type-Safe**: Full TypeScript support throughout the stack
 - **Modern Frontend**: Nuxt 4 with Vue 3 Composition API
 - **In-App Documentation**: Comprehensive guides powered by @nuxt/content
-- **Standalone Migrations**: Database schema managed independently via CLI
+- **Generated Migrations**: Schema changes and their migrations come from one definition
 - **Comprehensive Testing**: Gherkin-style tests for better documentation
 - **Developer Experience**: Dev containers and automations for quick setup
 

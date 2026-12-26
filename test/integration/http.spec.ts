@@ -114,6 +114,18 @@ describe('[contract] Content-Type enforcement', () => {
 })
 
 describe('[pin] Public read endpoints', () => {
+  it('GET /api/health reports a connected database', async () => {
+    const { status, body } = await rawFetch('/api/health')
+    expect(status).toBe(200)
+    expect(body).toMatchObject({ status: 'healthy', database: 'connected' })
+  })
+
+  it('GET /api/dashboard returns counts, without violations for anonymous visitors', async () => {
+    const { status, body } = await rawFetch('/api/dashboard')
+    expect(status).toBe(200)
+    expect(body).toMatchObject({ data: { counts: { technologies: expect.any(Number), violations: 0, licenseViolations: 0 } } })
+  })
+
   it('GET /api/systems returns 200', async () => {
     const { status, body } = await rawFetch('/api/systems')
     expect(status).toBe(200)

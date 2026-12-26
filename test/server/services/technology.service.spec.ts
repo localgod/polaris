@@ -10,7 +10,7 @@ vi.mock('../../../server/repositories/sbom.repository')
 
 const mockTech: TechnologyDetail = {
   name: 'React', type: 'framework', domain: 'framework', vendor: 'Meta',
-  lastReviewed: null, stewardTeamName: null, componentCount: 0, versions: [], approvals: []
+  lastReviewed: null, stewardTeamName: null, componentCount: 0, versions: []
 }
 
 describe('TechnologyService', () => {
@@ -190,80 +190,6 @@ describe('TechnologyService', () => {
       const params = vi.mocked(TechnologyRepository.prototype.createFromComponent).mock.calls[0][0]
       expect(params.vendor).toBe('Meta')
       expect(params.componentName).toBe('react')
-    })
-  })
-
-  describe('[contract] setApproval()', () => {
-    const baseInput = {
-      technologyName: 'React',
-      teamName: 'Platform Team',
-      time: 'invest',
-      userId: 'u1'
-    }
-
-    beforeEach(() => {
-      vi.mocked(TechnologyRepository.prototype.exists).mockResolvedValue(true)
-      vi.mocked(TechnologyRepository.prototype.findExistingApproval).mockResolvedValue(null)
-      vi.mocked(TechnologyRepository.prototype.upsertApproval).mockResolvedValue({ time: 'invest', team: 'Platform Team' })
-    })
-
-    it('should pass environment=null for a blanket approval', async () => {
-      await service.setApproval(baseInput)
-
-      expect(TechnologyRepository.prototype.upsertApproval).toHaveBeenCalledWith(
-        expect.objectContaining({ environment: null })
-      )
-    })
-
-    it('should pass environment when provided', async () => {
-      await service.setApproval({ ...baseInput, environment: 'prod' })
-
-      expect(TechnologyRepository.prototype.upsertApproval).toHaveBeenCalledWith(
-        expect.objectContaining({ environment: 'prod' })
-      )
-      expect(TechnologyRepository.prototype.findExistingApproval).toHaveBeenCalledWith('React', 'Platform Team', 'prod')
-    })
-
-    it('should reject an invalid environment value', async () => {
-      await expect(service.setApproval({ ...baseInput, environment: 'production' }))
-        .rejects.toMatchObject({ statusCode: 422 })
-    })
-
-    it('should reject an invalid TIME value', async () => {
-      await expect(service.setApproval({ ...baseInput, time: 'adopt' }))
-        .rejects.toMatchObject({ statusCode: 422 })
-    })
-
-    it('should look up existing approval scoped to the same environment', async () => {
-      vi.mocked(TechnologyRepository.prototype.findExistingApproval).mockResolvedValue({ time: 'tolerate', notes: null })
-
-      await service.setApproval({ ...baseInput, environment: 'staging' })
-
-      expect(TechnologyRepository.prototype.findExistingApproval).toHaveBeenCalledWith('React', 'Platform Team', 'staging')
-    })
-
-    it('should include team name and environment in the audit changes, not just entityId', async () => {
-      await service.setApproval({ ...baseInput, environment: 'prod' })
-
-      const params = vi.mocked(TechnologyRepository.prototype.upsertApproval).mock.calls[0][0]
-      expect(params.changes.team).toEqual({ before: 'Platform Team', after: 'Platform Team' })
-      expect(params.changes.environment).toEqual({ before: 'prod', after: 'prod' })
-    })
-
-    it('should pass correlationId through to the repository', async () => {
-      await service.setApproval({ ...baseInput, correlationId: 'corr-1' })
-
-      expect(TechnologyRepository.prototype.upsertApproval).toHaveBeenCalledWith(
-        expect.objectContaining({ correlationId: 'corr-1' })
-      )
-    })
-
-    it('should default correlationId to null when not provided', async () => {
-      await service.setApproval(baseInput)
-
-      expect(TechnologyRepository.prototype.upsertApproval).toHaveBeenCalledWith(
-        expect.objectContaining({ correlationId: null })
-      )
     })
   })
 

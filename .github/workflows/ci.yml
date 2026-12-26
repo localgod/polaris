@@ -76,6 +76,7 @@ jobs:
     outputs:
       test-layers: ${{ steps.build-matrix.outputs.test-layers }}
       db-layers: ${{ steps.build-matrix.outputs.db-layers }}
+      neo4j-layers: ${{ steps.build-matrix.outputs.neo4j-layers }}
       run-tests: ${{ steps.build-matrix.outputs.run-tests }}
       build-required: ${{ steps.build-matrix.outputs.build-required }}
     steps:
@@ -170,9 +171,10 @@ jobs:
           # (its own layer) — keep this list in sync when adding a test directory.
           ALL_LAYERS='["integration","server-api","server-services","server-repositories","server-utils","server-middleware","schema","app-unit","app-e2e"]'
 
-          # Only these layers talk to Neo4j; the rest skip the service container
-          # and the migrate/seed step.
-          echo 'db-layers=["integration","server-repositories","schema","app-e2e"]' >> $GITHUB_OUTPUT
+          # Only these layers use a database; the rest skip the service containers.
+          # Neo4j is just for the retired repositories and migrations (ADR-0009).
+          echo 'db-layers=["integration","server-repositories","app-e2e"]' >> $GITHUB_OUTPUT
+          echo 'neo4j-layers=["integration","server-repositories","schema"]' >> $GITHUB_OUTPUT
 
           # Config changes (package.json, vitest.config.ts, etc.) could break anything — run all layers
           if [[ '${{ steps.filter.outputs.config }}' == 'true' ]]; then
@@ -217,7 +219,7 @@ jobs:
       neo4j:
         # An empty image skips the container, so layers that never touch the
         # database don't wait for Neo4j to start.
-        image: ${{ contains(fromJson(needs.detect-changes.outputs.db-layers), matrix.test-layer) && 'neo4j:5.26-community' || '' }}
+        image: ${{ contains(fromJson(needs.detect-changes.outputs.neo4j-layers), matrix.test-layer) && 'neo4j:5.26-community' || '' }}
         env:
           NEO4J_AUTH: neo4j/testpassword
           NEO4J_PLUGINS: '["apoc"]'
@@ -232,8 +234,7 @@ jobs:
           --health-retries 5
           --health-start-period 30s
       postgres:
-        # Only repository specs use Postgres until the cutover in ADR-0009.
-        image: ${{ matrix.test-layer == 'server-repositories' && 'postgres:17' || '' }}
+        image: ${{ contains(fromJson(needs.detect-changes.outputs.db-layers), matrix.test-layer) && 'postgres:17' || '' }}
         env:
           POSTGRES_USER: polaris
           POSTGRES_PASSWORD: testpassword
@@ -245,6 +246,9 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://polaris:testpassword@localhost:5432/polaris
 
     steps:
       - name: Checkout
@@ -264,8 +268,12 @@ jobs:
         run: npx playwright install chromium --with-deps
 
       - name: Neo4j setup
-        if: contains(fromJson(needs.detect-changes.outputs.db-layers), matrix.test-layer)
+        if: contains(fromJson(needs.detect-changes.outputs.neo4j-layers), matrix.test-layer)
         uses: ./.github/actions/neo4j-setup
+
+      - name: Migrate and seed Postgres
+        if: matrix.test-layer == 'app-e2e' || matrix.test-layer == 'integration'
+        run: npm run db:migrate && npm run seed
 
       - name: Start dev server (E2E and HTTP integration tests)
         if: matrix.test-layer == 'app-e2e' || matrix.test-layer == 'integration'
@@ -287,9 +295,6 @@ jobs:
           echo "Dev server failed to start"
           exit 1
         env:
-          NEO4J_URI: bolt://localhost:7687
-          NEO4J_USERNAME: neo4j
-          NEO4J_PASSWORD: testpassword
           AUTH_SECRET: test-secret-for-vitest
 
       - name: Run ${{ matrix.test-layer }} tests with coverage

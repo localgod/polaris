@@ -4,7 +4,7 @@ import { logger } from '../../utils/logger'
 export default defineTask({
   meta: {
     name: 'components:cleanup-orphaned',
-    description: 'Delete Component nodes no longer used by any system and not claimed by a Technology, along with any Hash/ExternalReference/HealthSnapshot nodes left dangling'
+    description: 'Delete components no longer used by any system and not claimed by a Technology'
   },
   async run() {
     const repo = new ComponentRepository()
@@ -13,12 +13,6 @@ export default defineTask({
       logger.info({ deletedCount }, 'Deleted orphaned components')
     }
 
-    const satellites = await repo.deleteOrphanedSatellites()
-    const satellitesDeleted = satellites.hashes + satellites.externalReferences + satellites.healthSnapshots
-    if (satellitesDeleted > 0) {
-      logger.info(satellites, 'Deleted orphaned satellite nodes')
-    }
-
-    return { result: { deletedCount, ...satellites } }
+    return { result: { deletedCount } }
   }
 })

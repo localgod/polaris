@@ -1,21 +1,11 @@
-import { BaseRepository } from './base.repository'
-import type { Record as Neo4jRecord } from 'neo4j-driver'
-import type { BusinessCriticality, Repository, SystemEnvironment } from '~~/types/api'
-import { buildOrderByClause, type SortParams, type SortConfig } from '../utils/sorting'
-import { injectWhereConditions, injectPlaceholder, loadQuery } from '../utils/query-loader'
+import { and, eq, exists, isNull, ne, notExists, sql } from 'drizzle-orm'
+import { alias } from 'drizzle-orm/pg-core'
+import { components, repositories, systemComponents, systemRepositories, systems, teams } from '../database/schema'
 import { buildCreateChanges } from '../utils/audit-diff'
-
-const systemSortConfig: SortConfig = {
-  allowedFields: {
-    name: 's.name',
-    businessCriticality: 's.businessCriticality',
-    environment: 's.environment',
-    ownerTeam: 'team.name',
-    componentCount: 'componentCount',
-    repositoryCount: 'repositoryCount'
-  },
-  defaultOrderBy: 's.businessCriticality DESC, s.name ASC'
-}
+import type { SortParams } from '../utils/sorting'
+import type { BusinessCriticality, Repository, SystemEnvironment } from '~~/types/api'
+import { anyId, containsText, orderByFrom, BaseRepository, toIso, type NewAuditLog } from './base.repository'
+import { activeException, activeWaiver, complianceViolationKey, licenseViolationKey } from './governance-sql'
 
 export interface System {
   name: string
@@ -85,337 +75,286 @@ export interface CreateSystemParams {
 }
 
 
-/**
- * Repository for system-related data access
- */
+type Actor = { userId: string; realUserId?: string | null }
+
+const componentCount = sql<number>`(select count(*)::int from system_components u where u.system_id = ${systems.id} and u.is_direct)`
+const repositoryCount = sql<number>`(select count(*)::int from system_repositories r where r.system_id = ${systems.id})`
+
+const summary = {
+  name: systems.name,
+  domain: systems.domain,
+  ownerTeam: teams.name,
+  businessCriticality: systems.businessCriticality,
+  environment: systems.environment,
+  componentCount,
+  repositoryCount
+}
+
+const sortable = {
+  name: systems.name,
+  businessCriticality: systems.businessCriticality,
+  environment: systems.environment,
+  ownerTeam: teams.name,
+  componentCount,
+  repositoryCount
+}
+
+const licenseWaiver = activeWaiver('license', licenseViolationKey(
+  sql`s.name`, sql`coalesce(c.purl, c.name || '@' || c.version)`, sql`l.id`
+))
+
 export class SystemRepository extends BaseRepository {
-  /**
-   * Find all systems with their metadata and counts
-   * 
-   * Results are ordered by business criticality (critical first) then by name.
-   * 
-   * @returns Array of systems
-   */
   async findAll(sort?: SortParams, limit = 50, offset = 0, search?: string): Promise<{ data: System[]; total: number }> {
-    const [dataQuery, countQuery] = await Promise.all([
-      loadQuery('systems/find-all.cypher'),
-      loadQuery('systems/count.cypher')
+    const where = search ? containsText(systems.name, search) : undefined
+    const [rows, total] = await Promise.all([
+      this.db.select(summary).from(systems).leftJoin(teams, eq(teams.id, systems.ownerTeamId))
+        .where(where)
+        .orderBy(orderByFrom(sort ?? {}, sortable, sql`${systems.businessCriticality} desc`), systems.name)
+        .limit(limit).offset(offset),
+      this.db.$count(systems, where)
     ])
-    const orderBy = buildOrderByClause(sort || {}, systemSortConfig)
-    const conditions = search ? [`toLower(s.name) CONTAINS toLower($search)`] : []
-
-    const finalDataQuery = injectOrderBy(injectWhereConditions(dataQuery, conditions), orderBy)
-    const finalCountQuery = injectWhereConditions(countQuery, conditions)
-
-    const params: Record<string, unknown> = { limit, offset }
-    if (search) params.search = search
-    const countParams: Record<string, unknown> = search ? { search } : {}
-
-    const [{ records }, { records: countRecords }] = await Promise.all([
-      this.executeQuery(finalDataQuery, params),
-      this.executeQuery(finalCountQuery, countParams)
-    ])
-
-    const total = countRecords[0]?.get('total')?.toNumber() ?? 0
-    return { data: records.map(record => this.mapToSystem(record)), total }
+    return { data: rows.map(toSystem), total }
   }
 
-  /**
-   * Find a system by name
-   * 
-   * @param name - System name
-   * @returns System or null if not found
-   */
   async findByName(name: string): Promise<System | null> {
-    const query = await loadQuery('systems/find-by-name.cypher')
-    const { records } = await this.executeQuery(query, { name })
-    
-    if (records.length === 0) {
-      return null
-    }
-    
-    return this.mapToSystemDetail(records[0]!)
+    const [row] = await this.db.select({
+      ...summary,
+      description: systems.description,
+      lastSbomScanAt: sql<string | null>`(
+        select max(r.last_sbom_scan_at) from repositories r join system_repositories x on x.repository_id = r.id
+        where x.system_id = ${systems.id}
+      )`
+    }).from(systems).leftJoin(teams, eq(teams.id, systems.ownerTeamId)).where(eq(systems.name, name))
+    if (!row) return null
+    return Object.assign(toSystem(row), {
+      description: row.description,
+      lastSbomScanAt: row.lastSbomScanAt ? new Date(row.lastSbomScanAt).toISOString() : null
+    })
   }
 
-  /**
-   * Find a system by repository URL
-   * 
-   * Searches for a system that has a HAS_SOURCE_IN relationship
-   * to a repository with the given URL.
-   * 
-   * @param url - Repository URL (should be normalized)
-   * @returns System name or null if not found
-   */
   async findByRepositoryUrl(url: string): Promise<{ name: string } | null> {
-    const query = await loadQuery('systems/find-by-repository-url.cypher')
-    const { records } = await this.executeQuery(query, { url })
-    
-    if (records.length === 0) {
-      return null
-    }
-    
-    return { name: records[0]!.get('name') }
+    const [row] = await this.db.select({ name: systems.name }).from(systems)
+      .innerJoin(systemRepositories, eq(systemRepositories.systemId, systems.id))
+      .innerJoin(repositories, eq(repositories.id, systemRepositories.repositoryId))
+      .where(eq(repositories.url, url)).orderBy(systems.name).limit(1)
+    return row ?? null
   }
 
-  /**
-   * Check if a system exists
-   * 
-   * @param name - System name
-   * @returns True if system exists
-   */
   async exists(name: string): Promise<boolean> {
-    const query = await loadQuery('systems/check-exists.cypher')
-    const { records } = await this.executeQuery(query, { name })
-    
-    return records.length > 0
+    return await this.db.$count(systems, eq(systems.name, name)) > 0
   }
 
-  /**
-   * Create a new system with optional repositories
-   * 
-   * @param params - System creation parameters
-   * @returns Created system name
-   */
   async create(params: CreateSystemParams): Promise<string> {
-    const query = await loadQuery('systems/create.cypher')
-    const changes = JSON.stringify(buildCreateChanges({
-      name: params.name,
-      domain: params.domain,
-      businessCriticality: params.businessCriticality,
-      environment: params.environment,
-    }))
-    const { records } = await this.executeQuery(query, { ...params, realUserId: params.realUserId ?? null })
+    const { name, domain, businessCriticality, environment } = params
+    return await this.db.transaction(async (tx) => {
+      const [team] = await tx.select({ id: teams.id }).from(teams).where(eq(teams.name, params.ownerTeam)).for('key share')
+      if (!team) throw new Error('Failed to create system')
+      const [system] = await tx.insert(systems)
+        .values({ name, domain, businessCriticality, environment, ownerTeamId: team.id }).returning({ id: systems.id })
 
-    if (records.length === 0) {
-      throw new Error('Failed to create system')
-    }
-
-    const name = records[0]!.get('name')
-
-    await this.attachAuditLogBestEffort('systems/attach-audit-log.cypher', {
-      name,
-      operation: 'CREATE',
-      entityLabel: name,
-      changedFields: ['name', 'domain', 'businessCriticality', 'environment'],
-      changes,
-      userId: params.userId,
-      realUserId: params.realUserId ?? null
+      for (const repository of params.repositories) {
+        const [row] = await tx.insert(repositories).values({ url: repository.url, name: repository.name })
+          .onConflictDoUpdate({
+            target: repositories.url,
+            set: { name: repository.name, updatedAt: sql`now()`, lastSbomScanAt: null }
+          }).returning({ id: repositories.id })
+        await tx.insert(systemRepositories).values({ systemId: system!.id, repositoryId: row!.id }).onConflictDoNothing()
+      }
+      await this.auditBestEffort(tx, {
+        ...auditFields(name, params),
+        operation: 'CREATE',
+        changedFields: ['name', 'domain', 'businessCriticality', 'environment'],
+        changes: buildCreateChanges({ name, domain, businessCriticality, environment })
+      })
+      return name
     })
-
-    return name
   }
 
-  /**
-   * Delete a system and all its relationships
-   *
-   * The audit-log attach must happen BEFORE the delete — once the System
-   * node is gone there's nothing left to link an :AUDITS relationship to.
-   * It's still best-effort: a failure here is logged and the delete proceeds
-   * regardless (see BaseRepository.attachAuditLogBestEffort).
-   *
-   * @param name - System name
-   */
+  /** Also deletes components that only this system used, except those a technology has claimed (ADR-0004). */
   async delete(name: string, userId: string, changes: Record<string, { before: unknown; after: unknown }>, realUserId?: string | null): Promise<void> {
-    await this.attachAuditLogBestEffort('systems/attach-audit-log.cypher', {
-      name,
-      operation: 'DELETE',
-      entityLabel: name,
-      changedFields: [],
-      changes: JSON.stringify(changes),
-      userId,
-      realUserId: realUserId ?? null
-    })
+    await this.db.transaction(async (tx) => {
+      const [system] = await tx.select({ id: systems.id }).from(systems).where(eq(systems.name, name)).for('update')
+      if (!system) return
 
-    const query = await loadQuery('systems/delete.cypher')
-    await this.executeQuery(query, { name })
+      const other = alias(systemComponents, 'other')
+      // Locked, so that an import can't start using one of them until this is done.
+      const orphans = await tx.select({ id: components.id }).from(components).where(and(
+        isNull(components.technologyId),
+        exists(tx.select({ one: sql`1` }).from(systemComponents)
+          .where(and(eq(systemComponents.componentId, components.id), eq(systemComponents.systemId, system.id)))),
+        notExists(tx.select({ one: sql`1` }).from(other)
+          .where(and(eq(other.componentId, components.id), ne(other.systemId, system.id))))
+      )).orderBy(components.id).for('update')
+
+      await tx.delete(systems).where(eq(systems.id, system.id))
+      if (orphans.length > 0) {
+        await tx.delete(components).where(and(
+          anyId(components.id, orphans.map(row => row.id)),
+          isNull(components.technologyId),
+          notExists(tx.select({ one: sql`1` }).from(systemComponents).where(eq(systemComponents.componentId, components.id)))
+        ))
+      }
+      await this.auditBestEffort(tx, { ...auditFields(name, { userId, realUserId }), operation: 'DELETE', changes })
+    })
   }
 
-  /**
-   * Add a repository to a system using MERGE
-   *
-   * @param systemName - System name
-   * @param url - Normalized repository URL
-   * @param name - Repository name
-   * @returns Created/updated repository
-   */
   async addRepository(systemName: string, url: string, name: string, userId: string, realUserId?: string | null): Promise<Repository> {
-    const query = await loadQuery('systems/add-repository.cypher')
-    const { records } = await this.executeQuery(query, { systemName, url, name })
+    return await this.db.transaction(async (tx) => {
+      const [system] = await tx.select({ id: systems.id }).from(systems).where(eq(systems.name, systemName)).for('key share')
+      if (!system) throw new Error('Failed to add repository')
 
-    if (records.length === 0) {
-      throw new Error('Failed to add repository')
-    }
-
-    await this.attachAuditLogBestEffort('systems/attach-audit-log.cypher', {
-      name: systemName,
-      operation: 'ADD_REPOSITORY',
-      entityLabel: `${systemName} <- ${url}`,
-      changedFields: ['repositories'],
-      changes: null,
-      userId,
-      realUserId: realUserId ?? null
+      const [repository] = await tx.insert(repositories).values({ url, name })
+        .onConflictDoUpdate({ target: repositories.url, set: { updatedAt: sql`now()` } }).returning()
+      await tx.insert(systemRepositories).values({ systemId: system.id, repositoryId: repository!.id }).onConflictDoNothing()
+      await this.auditBestEffort(tx, {
+        ...auditFields(systemName, { userId, realUserId }),
+        operation: 'ADD_REPOSITORY',
+        entityLabel: `${systemName} <- ${url}`,
+        changedFields: ['repositories']
+      })
+      return toRepository(repository!)
     })
-
-    const record = records[0]!
-    return {
-      url: record.get('url'),
-      name: record.get('name'),
-      createdAt: record.get('createdAt')?.toString() || null,
-      updatedAt: record.get('updatedAt')?.toString() || null,
-      lastSbomScanAt: record.get('lastSbomScanAt')?.toString() || null,
-      systemCount: 1
-    }
   }
 
-  /**
-   * Get graph data for a system: all components and their technology links.
-   *
-   * Returns null when the system does not exist.
-   * Returns an empty array when the system exists but has no components.
-   *
-   * @param name - System name
-   * @returns Array of component rows with technology info, or null if system not found
-   */
   async getGraph(name: string): Promise<GraphComponentRow[] | null> {
-    const query = await loadQuery('systems/graph.cypher')
-    const { records } = await this.executeQuery(query, { name })
-
-    // Zero rows → system not found
-    if (records.length === 0) return null
-
-    // One row with c.name = null → system exists but has no components
-    if (records.length === 1 && records[0]!.get('name') === null) return []
-
-    return records.map(record => ({
-      systemName: record.get('systemName') as string,
-      name: record.get('name') as string | null,
-      version: record.get('version') as string | null,
-      packageManager: record.get('packageManager') as string | null,
-      purl: record.get('purl') as string | null,
-      cpe: record.get('cpe') as string | null,
-      type: record.get('type') as string | null,
-      group: record.get('group') as string | null,
-      scope: record.get('scope') as string | null,
-      description: record.get('description') as string | null,
-      licenses: (record.get('licenses') as Array<{ id?: string; name?: string; allowed?: boolean }>) ?? [],
-      technologyName: record.get('technologyName') as string | null,
-      direct: (record.get('direct') as boolean) ?? false,
-      dependsOnPurls: (record.get('dependsOnPurls') as string[]) ?? [],
-    }))
+    if (!await this.exists(name)) return null
+    const rows = await this.db.execute<GraphComponentRow & Record<string, unknown>>(sql`
+      select s.name as "systemName", c.name, c.version, c.package_manager as "packageManager", c.purl, c.cpe, c.type, c."group",
+        u.scope, c.description, t.name as "technologyName", u.is_direct as direct,
+        (
+          select coalesce(json_agg(json_build_object('id', l.id, 'name', l.name, 'allowed', l.allowed) order by l.id), '[]')
+          from component_licenses cl join licenses l on l.id = cl.license_id where cl.component_id = c.id
+        ) as licenses,
+        array(
+          select dep.purl from component_dependencies d
+          join components dep on dep.id = d.depends_on_id
+          join system_components used on used.component_id = dep.id and used.system_id = s.id
+          where d.component_id = c.id and dep.purl is not null order by dep.purl
+        ) as "dependsOnPurls"
+      from systems s
+      join system_components u on u.system_id = s.id
+      join components c on c.id = u.component_id
+      left join technologies t on t.id = c.technology_id
+      where s.name = ${name}
+      order by c.package_manager, c.name, c.version, c.id
+    `)
+    return [...rows]
   }
 
-  /**
-   * Get components with active issues (vulnerabilities, disallowed licenses, health flags)
-   *
-   * Returns an empty array when the system exists but has no issues.
-   * System-not-found must be checked by the caller before invoking this method.
-   *
-   * @param name - System name
-   * @returns Array of component issue rows
-   */
   async getIssues(name: string): Promise<ComponentIssueRow[]> {
-    const query = await loadQuery('systems/issues.cypher')
-    const { records } = await this.executeQuery(query, { name })
-    return records.map(record => ({
-      componentName: record.get('componentName') as string,
-      componentVersion: record.get('componentVersion') as string | null,
-      componentPurl: record.get('componentPurl') as string | null,
-      isDirect: (record.get('isDirect') as boolean) ?? false,
-      advisories: (record.get('advisories') as ComponentIssueRow['advisories']) ?? [],
-      disallowedLicenses: (record.get('disallowedLicenses') as ComponentIssueRow['disallowedLicenses']) ?? [],
-      eolStatus: record.get('eolStatus') as string | null,
-      eolDate: record.get('eolDate') as string | null,
-      isDeprecated: (record.get('isDeprecated') as boolean) ?? false,
-      maintenanceStatus: record.get('maintenanceStatus') as string | null,
+    const rows = await this.db.execute<ComponentIssueRow & Record<string, unknown>>(sql`
+      select c.name as "componentName", c.version as "componentVersion", c.purl as "componentPurl", u.is_direct as "isDirect",
+        advisory.found as advisories, license.found as "disallowedLicenses",
+        h.eol_status as "eolStatus", h.eol_date as "eolDate", coalesce(h.is_deprecated, false) as "isDeprecated",
+        h.maintenance_status as "maintenanceStatus"
+      from systems s
+      join system_components u on u.system_id = s.id
+      join components c on c.id = u.component_id
+      left join health_snapshots h on h.component_id = c.id
+      cross join lateral (
+        select count(*) as total, coalesce(json_agg(json_build_object(
+          'id', a.id, 'summary', a.summary, 'cvssScore', a.cvss_score, 'publishedAt', a.published_at
+        ) order by a.id), '[]') as found
+        from component_advisories ca join advisories a on a.id = ca.advisory_id where ca.component_id = c.id
+      ) advisory
+      cross join lateral (
+        select count(*) as total, coalesce(json_agg(json_build_object(
+          'id', l.id, 'name', l.name, 'category', l.category, 'allowed', l.allowed
+        ) order by l.id), '[]') as found
+        from component_licenses cl join licenses l on l.id = cl.license_id
+        where cl.component_id = c.id and l.allowed is not true and not exists ${licenseWaiver}
+      ) license
+      where s.name = ${name} and (
+        advisory.total > 0 or license.total > 0
+        or h.eol_status = 'unsupported' or h.is_deprecated or h.maintenance_status = 'stale'
+      )
+      order by u.is_direct desc, advisory.total desc, c.name, c.version, c.id
+    `)
+    return rows.map(row => ({
+      ...row,
+      advisories: row.advisories.map(advisory => ({
+        ...advisory, publishedAt: advisory.publishedAt ? new Date(advisory.publishedAt).toISOString() : null
+      }))
     }))
   }
 
-  /**
-   * Get raw signals for the compliance scorecard: SBOM freshness, TIME
-   * classification of used technologies, and disallowed-license usage.
-   *
-   * System-not-found must be checked by the caller before invoking this method.
-   *
-   * @param name - System name
-   * @returns Raw scorecard signals
-   */
+  /** A waived technology still counts as used, but not as a violation. */
   async getScorecardRaw(name: string): Promise<SystemScorecardRaw> {
-    const query = await loadQuery('systems/scorecard.cypher')
-    const { records } = await this.executeQuery(query, { name })
-    const record = records[0]!
-    return {
-      lastSbomScanAt: record.get('lastSbomScanAt')?.toString() || null,
-      usedTechnologyCount: record.get('usedTechnologyCount')?.toNumber() || 0,
-      unclassifiedCount: record.get('unclassifiedCount')?.toNumber() || 0,
-      eliminateCount: record.get('eliminateCount')?.toNumber() || 0,
-      licenseViolationCount: record.get('licenseViolationCount')?.toNumber() || 0,
-    }
+    const [row] = await this.db.execute<SystemScorecardRaw & Record<string, unknown>>(sql`
+      select
+        (
+          select max(r.last_sbom_scan_at) from repositories r join system_repositories x on x.repository_id = r.id
+          where x.system_id = s.id
+        ) as "lastSbomScanAt",
+        technology.*,
+        (
+          select count(distinct c.id)::int from system_components u
+          join components c on c.id = u.component_id
+          join component_licenses cl on cl.component_id = c.id
+          join licenses l on l.id = cl.license_id
+          where u.system_id = s.id and u.is_direct and l.allowed is not true and not exists ${licenseWaiver}
+        ) as "licenseViolationCount"
+      from systems s
+      left join teams owner on owner.id = s.owner_team_id
+      cross join lateral (
+        select count(*)::int as "usedTechnologyCount",
+          (count(*) filter (where w.id is null and coalesce(e.time, p.time) is null))::int as "unclassifiedCount",
+          (count(*) filter (where w.id is null and coalesce(e.time, p.time) = 'eliminate'))::int as "eliminateCount"
+        from technologies t
+        left join technology_policies p on p.technology_id = t.id and p.status = 'active'
+        left join lateral ${activeException({
+          policyId: sql`p.id`, scope: 'team', scopeName: sql`owner.name`, environment: sql`s.environment`
+        })} e on true
+        left join lateral ${activeWaiver('compliance', complianceViolationKey(sql`owner.name`, sql`t.name`))} w on true
+        where t.id in (
+          select c.technology_id from system_components u join components c on c.id = u.component_id
+          where u.system_id = s.id and u.is_direct
+        )
+      ) technology
+      where s.name = ${name}
+    `)
+    return { ...row!, lastSbomScanAt: row!.lastSbomScanAt ? new Date(row!.lastSbomScanAt).toISOString() : null }
   }
 
-  /**
-   * Get a system's current mutable properties, for diffing against an
-   * incoming PATCH body.
-   *
-   * @param name - System name
-   * @returns Current properties, or null if the system does not exist
-   */
   async getCurrentState(name: string): Promise<Record<string, unknown> | null> {
-    const query = await loadQuery('systems/get-current-state.cypher')
-    const { records } = await this.executeQuery(query, { name })
-    if (records.length === 0) return null
-    return records[0]!.get('props')
+    const [row] = await this.db.select({
+      description: systems.description,
+      domain: systems.domain,
+      businessCriticality: systems.businessCriticality,
+      environment: systems.environment
+    }).from(systems).where(eq(systems.name, name))
+    return row ?? null
   }
 
-  /**
-   * Get a system's current mutable properties (including ownerTeam), for
-   * diffing against an incoming PUT (full-replacement) body.
-   *
-   * @param name - System name
-   * @returns Current properties, or null if the system does not exist
-   */
   async getCurrentStateFull(name: string): Promise<Record<string, unknown> | null> {
-    const query = await loadQuery('systems/get-current-state-full.cypher')
-    const { records } = await this.executeQuery(query, { name })
-    if (records.length === 0) return null
-    return records[0]!.get('props')
+    const [row] = await this.db.select({
+      domain: systems.domain,
+      businessCriticality: systems.businessCriticality,
+      environment: systems.environment,
+      description: systems.description,
+      ownerTeam: teams.name
+    }).from(systems).leftJoin(teams, eq(teams.id, systems.ownerTeamId)).where(eq(systems.name, name))
+    return row ?? null
   }
 
   /**
-   * Apply a partial update (PATCH) to a system.
-   *
-   * @param name - System name
-   * @param setClauses - Cypher SET assignments for only the fields being updated (e.g. ['s.domain = $domain'])
-   * @param params - Query parameters, including $name and one entry per field in setClauses
-   * @returns The updated system projection, or null if the system does not exist
+   * The second argument is Cypher, so it is ignored: params.changedFields
+   * names the same fields. It can be dropped after the cutover.
    */
-  async updatePatch(name: string, setClauses: string[], params: Record<string, unknown>): Promise<unknown | null> {
-    const query = injectPlaceholder(
-      await loadQuery('systems/update-patch.cypher'),
-      'SET_CLAUSES', setClauses.join(', ')
-    )
-    const { records } = await this.executeQuery(query, { name, ...params })
-    if (records.length === 0) return null
+  async updatePatch(name: string, _setClauses: string[], params: Record<string, unknown>): Promise<unknown | null> {
+    const fields = params.changedFields as string[]
+    const patchable = ['description', 'domain', 'businessCriticality', 'environment']
+    const unknown = fields.find(field => !patchable.includes(field))
+    if (unknown) throw new Error(`Cannot patch system field '${unknown}'`)
 
-    await this.attachAuditLogBestEffort('systems/attach-audit-log.cypher', {
-      name,
-      operation: 'UPDATE',
-      entityLabel: name,
-      changedFields: params.changedFields,
-      changes: params.changes,
-      userId: params.userId,
-      realUserId: (params.realUserId as string | null | undefined) ?? null
+    return await this.change(name, Object.fromEntries(fields.map(field => [field, params[field]])), {
+      changedFields: fields,
+      changes: params.changes as string,
+      userId: params.userId as string,
+      realUserId: params.realUserId as string | null | undefined
     })
-
-    return records[0]!.get('system')
   }
 
-  /**
-   * Replace all mutable fields of a system (PUT), including reassigning
-   * its owner team.
-   *
-   * @param params - Full replacement field set plus audit metadata
-   * @returns The updated system projection, or null if the system does not exist
-   */
   async updatePut(params: {
     name: string
     domain: string
@@ -427,76 +366,65 @@ export class SystemRepository extends BaseRepository {
     realUserId?: string | null
     changes: string
   }): Promise<unknown | null> {
-    const query = await loadQuery('systems/update-put.cypher')
-    const { records } = await this.executeQuery(query, params)
-    if (records.length === 0) return null
-
-    await this.attachAuditLogBestEffort('systems/attach-audit-log.cypher', {
-      name: params.name,
-      operation: 'UPDATE',
-      entityLabel: params.name,
-      changedFields: ['domain', 'ownerTeam', 'businessCriticality', 'environment', 'description'],
-      changes: params.changes,
-      userId: params.userId,
-      realUserId: params.realUserId ?? null
+    const { domain, businessCriticality, environment, description } = params
+    const [team] = await this.db.select({ id: teams.id }).from(teams).where(eq(teams.name, params.ownerTeam))
+    if (!team) return null
+    return await this.change(params.name, { domain, businessCriticality, environment, description, ownerTeamId: team.id }, {
+      ...params, changedFields: ['domain', 'ownerTeam', 'businessCriticality', 'environment', 'description']
     })
-
-    return records[0]!.get('system')
   }
 
-  /**
-   * Get all repositories linked to a system
-   *
-   * @param systemName - System name
-   * @returns Array of repositories
-   */
   async getRepositories(systemName: string): Promise<Repository[]> {
-    const query = await loadQuery('systems/get-repositories.cypher')
-    const { records } = await this.executeQuery(query, { systemName })
-
-    return records.map(record => ({
-      url: record.get('url'),
-      name: record.get('name'),
-      createdAt: record.get('createdAt')?.toString() || null,
-      updatedAt: record.get('updatedAt')?.toString() || null,
-      lastSbomScanAt: record.get('lastSbomScanAt')?.toString() || null,
-      systemCount: 1
-    }))
+    const rows = await this.db.select({ repository: repositories }).from(repositories)
+      .innerJoin(systemRepositories, eq(systemRepositories.repositoryId, repositories.id))
+      .innerJoin(systems, eq(systems.id, systemRepositories.systemId))
+      .where(eq(systems.name, systemName)).orderBy(repositories.name, repositories.url)
+    return rows.map(row => toRepository(row.repository))
   }
 
-  /**
-   * Map Neo4j record to System domain object (list view)
-   */
-  private mapToSystem(record: Neo4jRecord): System {
-    return {
-      name: record.get('name'),
-      domain: record.get('domain'),
-      ownerTeam: record.get('ownerTeam'),
-      businessCriticality: record.get('businessCriticality'),
-      environment: record.get('environment'),
-      componentCount: record.get('componentCount').toNumber(),
-      repositoryCount: record.get('repositoryCount').toNumber()
-    }
+  private async change(
+    name: string,
+    values: Partial<typeof systems.$inferInsert>,
+    entry: Actor & { changedFields: string[]; changes: string }
+  ): Promise<Record<string, unknown> | null> {
+    return await this.db.transaction(async (tx) => {
+      const [system] = await tx.update(systems).set(values).where(eq(systems.name, name)).returning()
+      if (!system) return null
+      await this.auditBestEffort(tx, {
+        ...auditFields(name, entry), operation: 'UPDATE', changedFields: entry.changedFields, changes: JSON.parse(entry.changes)
+      })
+      const { id: _id, ownerTeamId, ...rest } = system
+      const [team] = ownerTeamId ? await tx.select({ name: teams.name }).from(teams).where(eq(teams.id, ownerTeamId)) : []
+      return { ...rest, ownerTeam: team?.name ?? null }
+    })
   }
+}
 
-  /**
-   * Map Neo4j record to System domain object (detail view)
-   */
-  private mapToSystemDetail(record: Neo4jRecord): System {
-    const system = record.get('system')
-    
-    // Convert Neo4j Integer objects to regular numbers
-    if (system.componentCount && typeof system.componentCount === 'object' && 'low' in system.componentCount) {
-      system.componentCount = system.componentCount.toNumber ? system.componentCount.toNumber() : system.componentCount.low
-    }
-    if (system.repositoryCount && typeof system.repositoryCount === 'object' && 'low' in system.repositoryCount) {
-      system.repositoryCount = system.repositoryCount.toNumber ? system.repositoryCount.toNumber() : system.repositoryCount.low
-    }
-    // Convert Neo4j DateTime to ISO string
-    if (system.lastSbomScanAt && typeof system.lastSbomScanAt === 'object' && 'toString' in system.lastSbomScanAt) {
-      system.lastSbomScanAt = system.lastSbomScanAt.toString()
-    }
-    
-    return system
+type SummaryRow = Omit<System, 'businessCriticality' | 'environment'> & { businessCriticality: string | null; environment: string | null }
+
+function toSystem(row: SummaryRow): System {
+  return {
+    name: row.name,
+    domain: row.domain,
+    ownerTeam: row.ownerTeam,
+    businessCriticality: row.businessCriticality as BusinessCriticality | null,
+    environment: row.environment as SystemEnvironment | null,
+    componentCount: row.componentCount,
+    repositoryCount: row.repositoryCount
   }
+}
+
+function toRepository(row: typeof repositories.$inferSelect): Repository {
+  return {
+    url: row.url,
+    name: row.name,
+    createdAt: toIso(row.createdAt),
+    updatedAt: toIso(row.updatedAt),
+    lastSbomScanAt: toIso(row.lastSbomScanAt),
+    systemCount: 1
+  }
+}
+
+function auditFields(name: string, actor: Actor): Omit<NewAuditLog, 'operation'> {
+  return { entityType: 'System', entityId: name, entityLabel: name, source: 'API', userId: actor.userId, realUserId: actor.realUserId }
 }

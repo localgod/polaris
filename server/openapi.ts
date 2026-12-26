@@ -618,22 +618,7 @@ This API implements **RMM Level 2** with proper use of HTTP methods and status c
             vendor: { type: 'string', nullable: true },
             lastReviewed: { type: 'string', nullable: true },
             stewardTeamName: { type: 'string', nullable: true },
-            versions: { type: 'array', items: { type: 'string' } },
-            approvals: { type: 'array', items: { $ref: '#/components/schemas/TechnologyApproval' } }
-          }
-        },
-        TechnologyApproval: {
-          type: 'object',
-          properties: {
-            team: { type: 'string' },
-            time: { type: 'string', enum: ['tolerate', 'invest', 'migrate', 'eliminate'] },
-            environment: { type: 'string', nullable: true, enum: ['dev', 'test', 'staging', 'prod'] },
-            approvedAt: { type: 'string' },
-            deprecatedAt: { type: 'string' },
-            eolDate: { type: 'string' },
-            migrationTarget: { type: 'string' },
-            notes: { type: 'string' },
-            approvedBy: { type: 'string' }
+            versions: { type: 'array', items: { type: 'string' } }
           }
         },
         System: {

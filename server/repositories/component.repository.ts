@@ -1,12 +1,18 @@
-import { BaseRepository } from './base.repository'
-import type { Record as Neo4jRecord } from 'neo4j-driver'
-import type { Component, ComponentDetail, DependencyNode, DependencyScope, GroupedComponent, GroupedComponentVersion, License } from '~~/types/api'
-import type { ComponentIdentity } from '~~/utils/component-identity'
-import { buildOrderByClause, type SortConfig } from '../utils/sorting'
+import { and, eq, exists, isNotNull, isNull, not, or, sql, type SQL } from 'drizzle-orm'
+import {
+  componentDependencies, componentExternalReferences, componentHashes, componentLicenses, components,
+  licenses, systemComponents, systems, technologies
+} from '../database/schema'
 import {
   buildDependencyTree, compareGroupedVersions, dedupeLicenses, formatVersionRange, stripPurlVersion,
   type DependencyPath, type DependencyPathNode
 } from '../utils/component-views'
+import type {
+  Component, ComponentDetail, ComponentType, DependencyNode, DependencyScope, ExternalReference, GroupedComponent,
+  GroupedComponentVersion, Hash, License
+} from '~~/types/api'
+import type { ComponentIdentity } from '~~/utils/component-identity'
+import { anyId, containsText, orderByFrom, BaseRepository } from './base.repository'
 
 export interface ComponentFilters {
   search?: string
@@ -99,563 +105,175 @@ export interface VersionSprawlRaw {
   affectedSystemCount: number
 }
 
-const componentSortConfig: SortConfig = {
-  allowedFields: {
-    name: 'c.name',
-    version: 'c.version',
-    packageManager: 'c.packageManager',
-    type: 'c.type',
-    systemCount: 'systemCount',
-    technologyName: 'tech.name'
-  },
-  defaultOrderBy: 'c.packageManager ASC, c.name ASC, c.version ASC'
+
+type ComponentRow = typeof components.$inferSelect
+
+interface ListedComponent {
+  row: ComponentRow
+  technologyName: string | null
+  systemCount: number
+  scope: string | null
+  isDirect: boolean | null
 }
 
-const groupedComponentSortConfig: SortConfig = {
-  allowedFields: {
-    name: 'group.name',
-    packageManager: 'group.packageManagerKey',
-    type: 'group.primaryType',
-    systemCount: 'group.systemCount'
-  },
-  defaultOrderBy: 'group.packageManagerKey ASC, group.name ASC'
+interface Related {
+  hashes: Hash[]
+  licenses: License[]
+  externalReferences: ExternalReference[]
 }
 
-// Fields computed after aggregation (Phase 2) — cannot be used in Phase 1 ORDER BY
-const postAggregationFields = new Set(['systemCount'])
+const systemCount = sql<number>`(select count(*)::int from system_components u where u.component_id = "components"."id")`
 
-/**
- * Repository for component-related data access
- */
+const sortable = {
+  name: components.name,
+  version: components.version,
+  packageManager: components.packageManager,
+  type: components.type,
+  systemCount,
+  technologyName: technologies.name
+}
+
+const managerKey = sql<string>`coalesce(${components.packageManager}, 'unknown')`
+const groupKey = sql<string>`coalesce(${components.group}, '')`
+const primaryType = sql<ComponentType | null>`min(${components.type})`
+const groupSystemCount = sql<number>`count(distinct ${systemComponents.systemId})::int`
+
+const sortableGroups = {
+  name: components.name,
+  packageManager: managerKey,
+  type: primaryType,
+  systemCount: groupSystemCount
+}
+
 export class ComponentRepository extends BaseRepository {
-  /**
-   * Build WHERE conditions and params from filters.
-   *
-   * All conditions reference only `c` and are applied before any OPTIONAL MATCH.
-   * Join-based filters (technology, license, hasLicense) use EXISTS subqueries so
-   * that a WHERE clause after an OPTIONAL MATCH is never needed — in Cypher, WHERE
-   * after OPTIONAL MATCH applies only to the optional pattern and does not filter rows.
-   */
-  private buildFilterConditions(filters: ComponentFilters): {
-    componentConditions: string[]
-    params: Record<string, unknown>
-  } {
-    const componentConditions: string[] = []
-    const params: Record<string, unknown> = {}
-
-    if (filters.search) {
-      componentConditions.push('(toLower(c.name) CONTAINS toLower($search) OR toLower(c.purl) CONTAINS toLower($search) OR toLower(COALESCE(c.group, \'\')) CONTAINS toLower($search))')
-      params.search = filters.search
-    }
-
-    if (filters.packageManager) {
-      componentConditions.push('c.packageManager = $packageManager')
-      params.packageManager = filters.packageManager
-    }
-
-    if (filters.componentPurls) {
-      componentConditions.push('c.purl IN $componentPurls')
-      params.componentPurls = filters.componentPurls
-    }
-
-    if (filters.type) {
-      componentConditions.push('c.type = $type')
-      params.type = filters.type
-    }
-
-    const usagePredicates: string[] = []
-    if (filters.directOnly) {
-      usagePredicates.push('u.isDirect = true')
-    }
-    if (filters.system && filters.depScope) {
-      usagePredicates.push('u.scope = $depScope')
-    }
-    if (filters.includeDev === false) {
-      usagePredicates.push('(u.scope IS NULL OR NOT u.scope IN ["dev", "test", "optional"])')
-    }
-
-    if (filters.system || filters.directOnly || filters.includeDev === false) {
-      const usageWhere = usagePredicates.length > 0 ? ` WHERE ${usagePredicates.join(' AND ')}` : ''
-      const systemPattern = filters.system ? '(sys:System {name: $system})' : '(:System)'
-      componentConditions.push(`EXISTS { MATCH ${systemPattern}-[u:USES]->(c)${usageWhere} }`)
-    }
-
-    if (filters.system) {
-      params.system = filters.system
-    }
-
-    if (filters.team) {
-      componentConditions.push('EXISTS { MATCH (:Team {name: $team})-[:OWNS]->(:System)-[:USES]->(c) }')
-      params.team = filters.team
-    }
-
-    if (filters.depScope && !filters.system) {
-      // scope filter without a system is not meaningful — ignore silently
-    }
-
-    if (filters.depScope) {
-      params.depScope = filters.depScope
-    }
-
-    if (filters.technology) {
-      componentConditions.push('EXISTS { MATCH (c)-[:IS_VERSION_OF]->(:Technology {name: $technology}) }')
-      params.technology = filters.technology
-    }
-
-    if (filters.license) {
-      componentConditions.push('EXISTS { MATCH (c)-[:HAS_LICENSE]->(:License {id: $license}) }')
-      params.license = filters.license
-    } else if (filters.hasLicense !== undefined) {
-      if (filters.hasLicense) {
-        componentConditions.push('EXISTS { (c)-[:HAS_LICENSE]->(:License) }')
-      } else {
-        componentConditions.push('NOT EXISTS { (c)-[:HAS_LICENSE]->(:License) }')
-      }
-    }
-
-    if (filters.licenseViolation) {
-      componentConditions.push('EXISTS { MATCH (c)-[:HAS_LICENSE]->(lic:License) WHERE lic.allowed = false }')
-    }
-
-    return { componentConditions, params }
-  }
-
-  /**
-   * Inject dynamic placeholders into a loaded query template.
-   */
-  private injectPlaceholders(
-    query: string,
-    replacements: Record<string, string>
-  ): string {
-    let result = query
-    for (const [placeholder, value] of Object.entries(replacements)) {
-      result = result.replaceAll(placeholder, value)
-    }
-    return result
-  }
-
-  /**
-   * Find all components with their metadata and total count in a single query.
-   *
-   * Loads the base query from find-all.cypher and injects dynamic
-   * WHERE conditions, license MATCH, and pagination. The total count
-   * is computed before pagination so only one round-trip is needed.
-   */
   async findAll(filters: ComponentFilters = {}): Promise<{ data: Component[]; total: number }> {
-    const baseQuery = await loadQuery('components/find-all.cypher')
-    const { componentConditions, params } = this.buildFilterConditions(filters)
+    const query = this.db.select({
+      row: components,
+      technologyName: technologies.name,
+      systemCount,
+      scope: systemComponents.scope,
+      isDirect: systemComponents.isDirect,
+      total: sql<number>`(count(*) over ())::int`
+    }).from(components)
+      .leftJoin(technologies, eq(technologies.id, components.technologyId))
+      .leftJoin(systemComponents, usageBy(filters.system))
+      .where(this.matching(filters))
+      .orderBy(
+        orderByFrom(filters, sortable, sql`${components.packageManager}, ${components.name}, ${components.version}`),
+        components.id
+      )
+      .$dynamic()
+    const rows = await (filters.limit === undefined ? query : query.limit(filters.limit).offset(filters.offset ?? 0))
 
-    // $system must always be defined — the Phase 2 query uses it to look up
-    // scope/isDirect from the USES edge for the filtered system context.
-    // When no system filter is active, it resolves to null and the head() returns null.
-    if (!params.system) {
-      params.system = null
-    }
-
-    const componentWhere = componentConditions.length > 0
-      ? `WHERE ${componentConditions.join(' AND ')}`
-      : ''
-
-    let pagination = ''
-    if (filters.limit !== undefined) {
-      pagination = 'SKIP toInteger($offset) LIMIT toInteger($limit)'
-      params.offset = filters.offset || 0
-      params.limit = filters.limit
-    }
-
-    const orderBy = buildOrderByClause(
-      { sortBy: filters.sortBy, sortOrder: filters.sortOrder },
-      componentSortConfig
-    )
-
-    // When sorting by a post-aggregation field (e.g. systemCount), compute it
-    // before the collect/unwind/pagination step so ORDER BY can reference it.
-    const isPostAggSort = filters.sortBy && postAggregationFields.has(filters.sortBy)
-    let preAggregation = ''
-    let preAggCollect = ''
-    let preAggUnwind = ''
-    let preOrderBy = orderBy
-
-    if (isPostAggSort) {
-      preAggregation = 'OPTIONAL MATCH (sys:System)-[:USES]->(c)\nWITH c, tech, count(DISTINCT sys) as preSystemCount'
-      preAggCollect = ', preSystemCount: preSystemCount'
-      preAggUnwind = ', row.preSystemCount as preSystemCount'
-      preOrderBy = orderBy.replace('systemCount', 'preSystemCount')
-    }
-
-    const cypher = this.injectPlaceholders(baseQuery, {
-      '{{COMPONENT_WHERE}}': componentWhere,
-      '{{PRE_AGGREGATION}}': preAggregation,
-      '{{PRE_AGG_COLLECT}}': preAggCollect,
-      '{{PRE_AGG_UNWIND}}': preAggUnwind,
-      '{{PRE_ORDER_BY}}': preOrderBy,
-      '{{ORDER_BY}}': orderBy,
-      '{{PAGINATION}}': pagination
-    })
-
-    const { records } = await this.executeQuery(cypher, params)
-    const total = records.length > 0 ? records[0]!.get('total').toNumber() : 0
-    return {
-      data: records.map(record => this.mapToComponent(record)),
-      total
-    }
+    const related = await this.loadRelated(rows.map(({ row }) => row.id))
+    return { data: rows.map(row => toComponent(row, related(row.row.id))), total: rows[0]?.total ?? 0 }
   }
 
+  /** Only versions that match the filters are included in a group. */
   async findAllGrouped(filters: ComponentFilters = {}): Promise<{ data: GroupedComponent[]; total: number }> {
-    const baseQuery = await loadQuery('components/find-all-grouped.cypher')
-    const { componentConditions, params } = this.buildFilterConditions(filters)
+    const query = this.db.select({
+      name: components.name,
+      group: groupKey,
+      packageManager: managerKey,
+      ids: sql<string[]>`array_agg(distinct ${components.id})`,
+      types: sql<ComponentType[] | null>`array_agg(distinct ${components.type}) filter (where ${components.type} is not null)`,
+      primaryType,
+      systemCount: groupSystemCount,
+      total: sql<number>`(count(*) over ())::int`
+    }).from(components)
+      .leftJoin(systemComponents, eq(systemComponents.componentId, components.id))
+      .where(this.matching(filters))
+      .groupBy(managerKey, groupKey, components.name)
+      .orderBy(
+        orderByFrom(filters, sortableGroups, sql`${managerKey}, ${components.name}`),
+        managerKey, components.name, groupKey
+      )
+      .$dynamic()
+    const groups = await (filters.limit === undefined ? query : query.limit(filters.limit).offset(filters.offset ?? 0))
 
-    if (!params.system) {
-      params.system = null
-    }
+    const ids = groups.flatMap(group => group.ids)
+    const [versions, related] = await Promise.all([
+      this.db.select({
+        row: components,
+        technologyName: technologies.name,
+        systemCount,
+        scope: systemComponents.scope,
+        isDirect: systemComponents.isDirect
+      }).from(components)
+        .leftJoin(technologies, eq(technologies.id, components.technologyId))
+        .leftJoin(systemComponents, usageBy(filters.system))
+        .where(anyId(components.id, ids)),
+      this.loadRelated(ids)
+    ])
+    const versionById = new Map(versions.map(version => [version.row.id, version]))
 
-    const groupedComponentConditions = componentConditions.map(condition =>
-      condition.replace(/\bc\b/g, 'candidate')
-    )
-    const expandedGroupComponentConditions = componentConditions.map(condition =>
-      condition.replace(/\bc\b/g, 'groupComponent')
-    )
-
-    const componentWhere = groupedComponentConditions.length > 0
-      ? `WHERE ${groupedComponentConditions.join(' AND ')}`
-      : ''
-    const groupComponentWhere = expandedGroupComponentConditions.length > 0
-      ? `  AND ${expandedGroupComponentConditions.join('\n  AND ')}`
-      : ''
-
-    let pagination = ''
-    if (filters.limit !== undefined) {
-      pagination = 'SKIP toInteger($offset) LIMIT toInteger($limit)'
-      params.offset = filters.offset || 0
-      params.limit = filters.limit
-    }
-
-    const orderBy = buildOrderByClause(
-      { sortBy: filters.sortBy, sortOrder: filters.sortOrder },
-      groupedComponentSortConfig
-    )
-
-    const cypher = this.injectPlaceholders(baseQuery, {
-      '{{COMPONENT_WHERE}}': componentWhere,
-      '{{GROUP_COMPONENT_WHERE}}': groupComponentWhere,
-      '{{ORDER_BY}}': orderBy,
-      '{{PAGINATION}}': pagination
-    })
-
-    const { records } = await this.executeQuery(cypher, params)
-    const total = records.length > 0 ? records[0]!.get('total').toNumber() : 0
     return {
-      data: records.map(record => this.mapToGroupedComponent(record)),
-      total
+      data: groups.map((group) => {
+        const versionDetails = group.ids
+          .flatMap(id => versionById.get(id) ?? [])
+          .map(version => toGroupedVersion(toComponent(version, related(version.row.id))))
+          .sort(compareGroupedVersions)
+        const versionNames = versionDetails.map(version => version.version)
+        return {
+          name: group.name,
+          group: group.group || null,
+          packageManager: group.packageManager,
+          versions: versionNames,
+          versionDetails,
+          versionRange: formatVersionRange(versionNames),
+          systemCount: group.systemCount,
+          licenses: dedupeLicenses(versionDetails.flatMap(version => version.licenses)),
+          types: group.types ?? [],
+          primaryType: group.primaryType,
+          purl: stripPurlVersion(versionDetails.find(version => version.purl)?.purl ?? null),
+          description: versionDetails.find(version => version.description)?.description ?? null
+        }
+      }),
+      total: groups[0]?.total ?? 0
     }
   }
 
   async findByIdentity(identity: ComponentIdentity): Promise<ComponentDetail | null> {
-    const query = await loadQuery('components/find-by-identity.cypher')
-    const params = {
-      purl: identity.purl || null,
-      name: identity.name || null,
-      version: identity.version || null,
-      packageManager: identity.packageManager || null,
-      group: identity.group || null
-    }
+    const [found] = await this.db.select({ row: components, technologyName: technologies.name, systemCount })
+      .from(components)
+      .leftJoin(technologies, eq(technologies.id, components.technologyId))
+      .where(matchesIdentity(identity))
+      .orderBy(components.id)
+      .limit(1)
+    if (!found) return null
 
-    const { records } = await this.executeQuery(query, params)
-    if (records.length === 0) return null
-    return this.mapToComponentDetail(records[0]!)
-  }
+    const { id } = found.row
+    const directScopes = sql<string[]>`(
+      select coalesce(array_agg(distinct u.scope), '{}') from system_components u
+      where u.component_id = "components"."id" and u.is_direct and u.scope is not null
+    )`
+    const [related, usedBy, dependencies] = await Promise.all([
+      this.loadRelated([id]),
+      this.db.select({ name: systems.name, scope: systemComponents.scope, isDirect: systemComponents.isDirect })
+        .from(systemComponents)
+        .innerJoin(systems, eq(systems.id, systemComponents.systemId))
+        .where(eq(systemComponents.componentId, id))
+        .orderBy(systems.name),
+      this.db.select({ row: components, directScopes }).from(componentDependencies)
+        .innerJoin(components, eq(components.id, componentDependencies.dependsOnId))
+        .where(eq(componentDependencies.componentId, id))
+        .orderBy(components.name, components.version, components.id)
+    ])
 
-  async findDependencies(
-    identity: ComponentIdentity,
-    filters: ComponentDependencyFilters
-  ): Promise<ComponentDependencyTree | null> {
-    const baseQuery = await loadQuery('components/find-dependencies-recursive.cypher')
-    const query = this.injectPlaceholders(baseQuery, {
-      '{{MAX_DEPTH}}': String(filters.maxDepth)
-    })
-    const params = {
-      purl: identity.purl || null,
-      name: identity.name || null,
-      version: identity.version || null,
-      packageManager: identity.packageManager || null,
-      group: identity.group || null,
-      system: filters.system || null,
-      scopes: filters.scopes ?? [],
-      pathLimit: Math.max(filters.limit * filters.maxDepth * 2, filters.limit)
-    }
-
-    const { records } = await this.executeQuery(query, params)
-    if (records.length === 0) return null
-
-    const record = records[0]!
-    const root = record.get('root') as DependencyPathNode
-    const paths = (record.get('paths') ?? []) as DependencyPath[]
-
-    const tree = buildDependencyTree(root, paths, filters.limit)
-    const pathCount = record.get('pathCount').toNumber()
-    const reachedPathLimit = pathCount >= params.pathLimit
-
+    const component = toComponent({ ...found, scope: null, isDirect: null }, related(id))
     return {
-      ...tree,
-      truncated: tree.truncated || reachedPathLimit,
-      maxDepth: filters.maxDepth,
-      systemExists: record.get('systemExists') as boolean
-    }
-  }
-
-  async getLinkSuggestions(skip: number, limit: number, search?: string): Promise<{ data: LinkSuggestion[]; total: number }> {
-    const countQuery = await loadQuery('components/link-suggestions-count.cypher')
-    const dataQuery = await loadQuery('components/link-suggestions.cypher')
-
-    const { records: countRecords } = await this.executeQuery(countQuery, { search: search || null })
-    const total = countRecords.length > 0 ? countRecords[0]!.get('total').toNumber() : 0
-
-    const { records } = await this.executeQuery(dataQuery, { skip, limit, search: search || null })
-    return {
-      data: records.map(record => ({
-        purl: record.get('purl') as string,
-        name: record.get('name') as string,
-        group: record.get('group') as string | null,
-        packageManager: record.get('packageManager') as string | null,
-        description: record.get('description') as string | null,
-        purlName: record.get('purlName') as string,
-        suggestedTechnologies: (record.get('suggestedTechnologies') as string[]).filter(Boolean),
-        hasExactMatch: record.get('hasExactMatch') as boolean
-      })),
-      total
-    }
-  }
-
-  async dismissLink(component: ComponentIdentityKey): Promise<void> {
-    const query = await loadQuery('components/dismiss-link.cypher')
-    await this.executeQuery(query, {
-      componentName: component.name,
-      componentGroup: component.group ?? null,
-      componentPackageManager: component.packageManager ?? null
-    })
-  }
-
-  async undismissLink(component: ComponentIdentityKey): Promise<void> {
-    const query = await loadQuery('components/undismiss-link.cypher')
-    await this.executeQuery(query, {
-      componentName: component.name,
-      componentGroup: component.group ?? null,
-      componentPackageManager: component.packageManager ?? null
-    })
-  }
-
-  async getDismissedLinks(skip: number, limit: number, search?: string): Promise<{ data: DismissedComponent[]; total: number }> {
-    const countQuery = await loadQuery('components/dismissed-links-count.cypher')
-    const dataQuery = await loadQuery('components/dismissed-links.cypher')
-
-    const { records: countRecords } = await this.executeQuery(countQuery, { search: search || null })
-    const total = countRecords.length > 0 ? countRecords[0]!.get('total').toNumber() : 0
-
-    const { records } = await this.executeQuery(dataQuery, { skip, limit, search: search || null })
-    return {
-      data: records.map(record => ({
-        name: record.get('name') as string,
-        group: record.get('group') as string | null,
-        packageManager: record.get('packageManager') as string | null,
-        description: record.get('description') as string | null,
-        purl: record.get('purl') as string | null,
-        dismissedAt: record.get('dismissedAt') as string
-      })),
-      total
-    }
-  }
-
-  async findEOLCandidates(): Promise<ComponentEOLCandidate[]> {
-    const query = await loadQuery('components/find-eol-candidates.cypher')
-    const { records } = await this.executeQuery(query, {})
-    return records.map(record => ({
-      name: record.get('name'),
-      version: record.get('version'),
-      packageManager: record.get('packageManager'),
-      purl: record.get('purl'),
-      group: record.get('group'),
-      technologyName: record.get('technologyName'),
-      systems: ((record.get('systems') ?? []) as string[])
-        .filter(Boolean)
-        .map(name => ({ name }))
-    }))
-  }
-
-  async deleteOrphaned(batchSize = 500): Promise<number> {
-    const query = await loadQuery('components/cleanup-orphaned.cypher')
-    let totalDeleted = 0
-    while (true) {
-      const { records } = await this.executeQuery(query, { batchSize })
-      const deleted = records[0]?.get('deletedCount')?.toNumber() ?? 0
-      totalDeleted += deleted
-      if (deleted === 0) break
-    }
-    return totalDeleted
-  }
-
-  /**
-   * Delete Hash, ExternalReference, and HealthSnapshot nodes left dangling
-   * once every Component that referenced them is gone or has moved on to a
-   * different one — see the query files for exactly how each becomes
-   * orphaned. Safe to run independently of deleteOrphaned(): a satellite
-   * node can go orphaned either because its Component was deleted, or (for
-   * Hash/ExternalReference) because an SBOM re-scan repointed the same
-   * still-live Component at a different shared node.
-   */
-  async deleteOrphanedSatellites(batchSize = 500): Promise<{
-    hashes: number
-    externalReferences: number
-    healthSnapshots: number
-  }> {
-    const runBatched = async (queryPath: string): Promise<number> => {
-      const query = await loadQuery(queryPath)
-      let total = 0
-      while (true) {
-        const { records } = await this.executeQuery(query, { batchSize })
-        const deleted = records[0]?.get('deletedCount')?.toNumber() ?? 0
-        total += deleted
-        if (deleted === 0) break
-      }
-      return total
-    }
-
-    return {
-      hashes: await runBatched('components/cleanup-orphaned-hashes.cypher'),
-      externalReferences: await runBatched('components/cleanup-orphaned-external-refs.cypher'),
-      healthSnapshots: await runBatched('components/cleanup-orphaned-health-snapshots.cypher'),
-    }
-  }
-
-  async findVersionSprawl(minVersions = 2): Promise<VersionSprawlRaw[]> {
-    const query = await loadQuery('components/detect-version-sprawl.cypher')
-    const { records } = await this.executeQuery(query, { minVersions })
-    return records.map(record => ({
-      technologyName: record.get('technologyName'),
-      versions: record.get('versions') as string[],
-      versionCount: record.get('versionCount').toNumber(),
-      versionBreakdown: (record.get('versionBreakdown') as Array<{
-        version: string
-        systemCount: { toNumber(): number }
-        systems: string[]
-      }>).map(vb => ({
-        version: vb.version,
-        systemCount: vb.systemCount.toNumber(),
-        systems: vb.systems
-      })),
-      affectedSystemCount: record.get('affectedSystemCount').toNumber()
-    }))
-  }
-
-  /**
-   * Map Neo4j record to Component domain object
-   */
-  private mapToComponent(record: Neo4jRecord): Component {
-    return {
-      name: record.get('name'),
-      version: record.get('version'),
-      packageManager: record.get('packageManager'),
-      purl: record.get('purl'),
-      cpe: record.get('cpe'),
-      bomRef: record.get('bomRef'),
-      type: record.get('type'),
-      group: record.get('group'),
-      scope: record.get('scope') ?? null,
-      isDirect: record.get('isDirect') ?? null,
-      hashes: (record.get('hashes') ?? []).filter((h: { algorithm?: string; value?: string }) => h.algorithm),
-      licenses: (record.get('licenses') ?? []).filter((l: { id?: string; name?: string }) => l.id || l.name),
-      copyright: record.get('copyright'),
-      supplier: record.get('supplier'),
-      author: record.get('author'),
-      publisher: record.get('publisher'),
-      description: record.get('description'),
-      homepage: record.get('homepage'),
-      externalReferences: (record.get('externalReferences') ?? []).filter((r: { type?: string; url?: string }) => r.type),
-      releaseDate: record.get('releaseDate')?.toString(),
-      publishedDate: record.get('publishedDate')?.toString(),
-      modifiedDate: record.get('modifiedDate')?.toString(),
-      technologyName: record.get('technologyName'),
-      systemCount: record.get('systemCount').toNumber()
-    }
-  }
-
-  private mapToGroupedComponent(record: Neo4jRecord): GroupedComponent {
-    const versionDetails = ((record.get('versionDetails') ?? []) as Record<string, unknown>[])
-      .map(version => this.mapToGroupedComponentVersion(version))
-      .sort(compareGroupedVersions)
-
-    const versions = versionDetails.map(version => version.version)
-    const licenses = dedupeLicenses(versionDetails.flatMap(version => version.licenses))
-    const description = versionDetails.find(version => version.description)?.description ?? null
-    const purl = stripPurlVersion(versionDetails.find(version => version.purl)?.purl ?? null)
-
-    return {
-      name: record.get('name'),
-      group: record.get('group'),
-      packageManager: record.get('packageManager'),
-      versions,
-      versionDetails,
-      versionRange: formatVersionRange(versions),
-      systemCount: record.get('systemCount').toNumber(),
-      licenses,
-      types: (record.get('types') ?? []).filter(Boolean),
-      primaryType: record.get('primaryType'),
-      purl,
-      description
-    }
-  }
-
-  private mapToGroupedComponentVersion(version: Record<string, unknown>): GroupedComponentVersion {
-    return {
-      name: version.name as string,
-      version: version.version as string,
-      packageManager: version.packageManager as string | null,
-      purl: version.purl as string | null,
-      cpe: version.cpe as string | null,
-      bomRef: version.bomRef as string | null,
-      type: version.type as GroupedComponentVersion['type'],
-      group: version.group as string | null,
-      scope: (version.scope ?? null) as DependencyScope | null,
-      isDirect: (version.isDirect ?? null) as boolean | null,
-      licenses: ((version.licenses ?? []) as License[]).filter(license => license.id || license.name),
-      homepage: version.homepage as string | null,
-      externalReferences: ((version.externalReferences ?? []) as GroupedComponentVersion['externalReferences']).filter(ref => ref.type),
-      description: version.description as string | null,
-      releaseDate: version.releaseDate?.toString() ?? null,
-      publishedDate: version.publishedDate?.toString() ?? null,
-      modifiedDate: version.modifiedDate?.toString() ?? null,
-      technologyName: version.technologyName as string | null,
-      systemCount: toNumber(version.systemCount)
-    }
-  }
-
-  private mapToComponentDetail(record: Neo4jRecord): ComponentDetail {
-    return {
-      ...this.mapToComponent(record),
-      systems: (record.get('systems') ?? [])
-        .filter((system: { name?: string }) => system.name)
-        .map((system: { name: string; scope?: string | null; isDirect?: boolean | null }) => ({
-          name: system.name,
-          scope: system.scope ?? null,
-          isDirect: system.isDirect ?? null
-        })),
-      directDependencies: (record.get('directDependencies') ?? [])
-        .filter((dependency: { name?: string; version?: string | null }) => dependency.name && dependency.version)
-        .map((dependency: {
-          name: string
-          group?: string | null
-          version: string
-          packageManager?: string | null
-          purl?: string | null
-          scope?: string | null
-          isDirect?: boolean
-        }) => ({
-          name: dependency.name,
-          group: dependency.group ?? null,
-          version: dependency.version,
-          packageManager: dependency.packageManager ?? null,
-          purl: dependency.purl ?? null,
-          scope: dependency.scope ?? null,
-          isDirect: true
+      ...component,
+      licenses: component.licenses.map(({ allowed: _allowed, ...license }) => license),
+      systems: usedBy.map(usage => ({ ...usage, scope: usage.scope as DependencyScope | null })),
+      directDependencies: dependencies.map(({ row, directScopes }) => ({
+        name: row.name,
+        group: row.group,
+        version: row.version,
+        packageManager: row.packageManager,
+        purl: row.purl,
+        // Systems can use a dependency in different scopes, so only a unanimous one is shown.
+        scope: directScopes.length === 1 ? directScopes[0] as DependencyScope : null,
+        isDirect: true
       })),
       eol: null,
       packageMetadata: null,
@@ -665,12 +283,391 @@ export class ComponentRepository extends BaseRepository {
     }
   }
 
+  /**
+   * Walk the tree one level at a time, loading each component's dependencies once.
+   *
+   * Asking the database for every path instead would grow exponentially with depth.
+   * A component that repeats one of its ancestors is kept, so the cycle can be
+   * reported, but not expanded.
+   */
+  async findDependencies(
+    identity: ComponentIdentity,
+    filters: ComponentDependencyFilters
+  ): Promise<ComponentDependencyTree | null> {
+    const [root] = await this.db.select({ ...pathNode, scope: sql<null>`null` }).from(components)
+      .where(matchesIdentity(identity)).orderBy(components.id).limit(1)
+    if (!root) return null
+
+    const [system] = filters.system
+      ? await this.db.select({ id: systems.id }).from(systems).where(eq(systems.name, filters.system))
+      : []
+    const systemExists = !filters.system || Boolean(system)
+    const pathLimit = Math.max(filters.limit * filters.maxDepth * 2, filters.limit)
+
+    const paths: DependencyPath[] = []
+    if (await this.canWalk(root.elementId, filters, system?.id)) {
+      const dependenciesOf = new Map<string, DependencyPathNode[]>()
+      let frontier: DependencyPath[] = [{ nodes: [] }]
+
+      for (let depth = 0; depth < filters.maxDepth && frontier.length > 0 && paths.length < pathLimit; depth++) {
+        const tip = (path: DependencyPath) => path.nodes.at(-1)?.elementId ?? root.elementId
+        await this.loadDependencies(new Set(frontier.map(tip)), dependenciesOf, filters.scopes ?? [], system?.id)
+
+        const next: DependencyPath[] = []
+        for (const path of frontier) {
+          const seen = new Set([root.elementId, ...path.nodes.map(node => node.elementId)])
+          for (const node of dependenciesOf.get(tip(path)) ?? []) {
+            if (paths.length >= pathLimit) break
+            const extended = { nodes: [...path.nodes, node] }
+            paths.push(extended)
+            if (!seen.has(node.elementId)) next.push(extended)
+          }
+        }
+        frontier = next
+      }
+    }
+
+    const tree = buildDependencyTree(root, paths, filters.limit)
+    return {
+      ...tree,
+      truncated: tree.truncated || paths.length >= pathLimit,
+      maxDepth: filters.maxDepth,
+      systemExists
+    }
+  }
+
+  async getLinkSuggestions(skip: number, limit: number, search?: string): Promise<{ data: LinkSuggestion[]; total: number }> {
+    const purlName = sql<string>`lower(split_part(split_part(${components.purl}, '/', -1), '@', 1))`
+    const unlinked = and(
+      isNull(components.technologyId),
+      isNull(components.linkDismissedAt),
+      isNotNull(components.purl),
+      sql`${purlName} <> ''`,
+      this.usedDirectly(),
+      search ? containsText(components.name, search) : undefined
+    )
+    const candidates = this.db.$with('candidates').as(
+      this.db.select({
+        name: components.name,
+        group: components.group,
+        packageManager: components.packageManager,
+        purlName: purlName.as('purl_name'),
+        description: firstValue(components.description).as('description'),
+        purl: firstValue(components.purl).as('purl')
+      }).from(components).where(unlinked)
+        .groupBy(components.name, components.group, components.packageManager, purlName)
+    )
+    const exactMatches = sql<string[]>`array(
+      select t.name from technologies t where lower(t.name) = ${candidates.purlName} order by t.name
+    )`
+    const partialMatches = sql<string[]>`array(
+      select t.name from technologies t
+      where position(${candidates.purlName} in lower(t.name)) > 0 and lower(t.name) <> ${candidates.purlName}
+      order by t.name limit 4
+    )`
+
+    const [rows, total] = await Promise.all([
+      this.db.with(candidates).select({
+        purl: candidates.purl,
+        name: candidates.name,
+        group: candidates.group,
+        packageManager: candidates.packageManager,
+        description: candidates.description,
+        purlName: candidates.purlName,
+        exactMatches,
+        partialMatches
+      }).from(candidates)
+        .orderBy(sql`cardinality(${exactMatches}) = 0`, candidates.name, candidates.group, candidates.packageManager, candidates.purlName)
+        .limit(limit).offset(skip),
+      this.countPackages(unlinked)
+    ])
+
+    return {
+      data: rows.map(({ exactMatches, partialMatches, ...row }) => ({
+        ...row,
+        purl: row.purl!,
+        suggestedTechnologies: [...exactMatches, ...partialMatches],
+        hasExactMatch: exactMatches.length > 0
+      })),
+      total
+    }
+  }
+
+  async dismissLink(component: ComponentIdentityKey): Promise<void> {
+    await this.db.update(components).set({ linkDismissedAt: sql`now()` }).where(matchesPackage(component))
+  }
+
+  async undismissLink(component: ComponentIdentityKey): Promise<void> {
+    await this.db.update(components).set({ linkDismissedAt: null }).where(matchesPackage(component))
+  }
+
+  async getDismissedLinks(skip: number, limit: number, search?: string): Promise<{ data: DismissedComponent[]; total: number }> {
+    const dismissed = and(isNotNull(components.linkDismissedAt), search ? containsText(components.name, search) : undefined)
+    const dismissedAt = sql<Date>`max(${components.linkDismissedAt})`.mapWith(components.linkDismissedAt)
+    const [rows, total] = await Promise.all([
+      this.db.select({
+        name: components.name,
+        group: components.group,
+        packageManager: components.packageManager,
+        description: firstValue(components.description),
+        purl: firstValue(components.purl),
+        dismissedAt
+      }).from(components).where(dismissed)
+        .groupBy(components.name, components.group, components.packageManager)
+        .orderBy(sql`${dismissedAt} desc`, components.name, components.group, components.packageManager)
+        .limit(limit).offset(skip),
+      this.countPackages(dismissed)
+    ])
+    return { data: rows.map(row => ({ ...row, dismissedAt: row.dismissedAt.toISOString() })), total }
+  }
+
+  async findEOLCandidates(): Promise<ComponentEOLCandidate[]> {
+    const rows = await this.db.select({
+      name: components.name,
+      version: components.version,
+      packageManager: components.packageManager,
+      purl: components.purl,
+      group: components.group,
+      technologyName: technologies.name,
+      systems: sql<string[]>`array_agg(${systems.name} order by ${systems.name})`
+    }).from(components)
+      .innerJoin(systemComponents, and(eq(systemComponents.componentId, components.id), eq(systemComponents.isDirect, true)))
+      .innerJoin(systems, eq(systems.id, systemComponents.systemId))
+      .leftJoin(technologies, eq(technologies.id, components.technologyId))
+      .where(isNotNull(components.purl))
+      .groupBy(components.id, technologies.name)
+      .orderBy(sql`coalesce(${technologies.name}, ${components.name})`, components.version, components.id)
+    return rows.map(row => ({ ...row, systems: row.systems.map(name => ({ name })) }))
+  }
+
+  /** Delete components that no system uses and no technology claims. */
+  async deleteOrphaned(): Promise<number> {
+    const deleted = await this.db.delete(components).where(and(
+      isNull(components.technologyId),
+      not(exists(this.db.select({ one: sql`1` }).from(systemComponents).where(eq(systemComponents.componentId, components.id))))
+    )).returning({ id: components.id })
+    return deleted.length
+  }
+
+  async findVersionSprawl(minVersions = 2): Promise<VersionSprawlRaw[]> {
+    const rows = await this.db.select({
+      technologyName: technologies.name,
+      version: components.version,
+      systems: sql<string[]>`array_agg(distinct ${systems.name})`
+    }).from(components)
+      .innerJoin(technologies, eq(technologies.id, components.technologyId))
+      .innerJoin(systemComponents, and(eq(systemComponents.componentId, components.id), eq(systemComponents.isDirect, true)))
+      .innerJoin(systems, eq(systems.id, systemComponents.systemId))
+      .groupBy(technologies.name, components.version)
+      .orderBy(technologies.name, components.version)
+
+    return [...Map.groupBy(rows, row => row.technologyName)]
+      .filter(([, versions]) => versions.length >= minVersions)
+      .map(([technologyName, versions]) => ({
+        technologyName,
+        versions: versions.map(({ version }) => version),
+        versionCount: versions.length,
+        versionBreakdown: versions.map(({ version, systems }) => ({ version, systemCount: systems.length, systems })),
+        affectedSystemCount: new Set(versions.flatMap(({ systems }) => systems)).size
+      }))
+      .sort((a, b) => b.versionCount - a.versionCount || b.affectedSystemCount - a.affectedSystemCount)
+  }
+
+  private matching(filters: ComponentFilters): SQL | undefined {
+    const { system, search } = filters
+    const usage = system || filters.directOnly || filters.includeDev === false
+      ? and(
+          system ? eq(systems.name, system) : undefined,
+          filters.directOnly ? eq(systemComponents.isDirect, true) : undefined,
+          // A scope only means something for a particular system.
+          system && filters.depScope ? eq(systemComponents.scope, filters.depScope) : undefined,
+          filters.includeDev === false
+            ? sql`coalesce(${systemComponents.scope}, '') not in ('dev', 'test', 'optional')`
+            : undefined
+        ) ?? sql`true`
+      : undefined
+    const hasLicense = (condition?: SQL) => exists(
+      this.db.select({ one: sql`1` }).from(componentLicenses)
+        .innerJoin(licenses, eq(licenses.id, componentLicenses.licenseId))
+        .where(and(eq(componentLicenses.componentId, components.id), condition))
+    )
+
+    return and(
+      search
+        ? or(containsText(components.name, search), containsText(components.purl, search), containsText(components.group, search))
+        : undefined,
+      filters.packageManager ? eq(components.packageManager, filters.packageManager) : undefined,
+      filters.componentPurls ? sql`${components.purl} = any(${sql.param(filters.componentPurls)}::text[])` : undefined,
+      filters.type ? eq(components.type, filters.type) : undefined,
+      usage && exists(
+        this.db.select({ one: sql`1` }).from(systemComponents)
+          .innerJoin(systems, eq(systems.id, systemComponents.systemId))
+          .where(and(eq(systemComponents.componentId, components.id), usage))
+      ),
+      filters.team
+        ? sql`exists (
+            select 1 from system_components u join systems s on s.id = u.system_id join teams t on t.id = s.owner_team_id
+            where u.component_id = ${components.id} and t.name = ${filters.team}
+          )`
+        : undefined,
+      filters.technology
+        ? sql`${components.technologyId} = (select t.id from technologies t where t.name = ${filters.technology})`
+        : undefined,
+      filters.license
+        ? hasLicense(eq(licenses.id, filters.license))
+        : filters.hasLicense === undefined ? undefined : filters.hasLicense ? hasLicense() : not(hasLicense()),
+      filters.licenseViolation ? hasLicense(eq(licenses.allowed, false)) : undefined
+    )
+  }
+
+  private usedDirectly(): SQL {
+    return exists(this.db.select({ one: sql`1` }).from(systemComponents)
+      .where(and(eq(systemComponents.componentId, components.id), eq(systemComponents.isDirect, true))))
+  }
+
+  /** Count packages rather than versions. */
+  private async countPackages(where: SQL | undefined): Promise<number> {
+    const [row] = await this.db.select({
+      total: sql<number>`count(distinct (${components.name}, ${groupKey}, coalesce(${components.packageManager}, '')))::int`
+    }).from(components).where(where)
+    return row!.total
+  }
+
+  /** Load hashes, licences and references for many components, returning a lookup by component id. */
+  private async loadRelated(ids: string[]): Promise<(id: string) => Related> {
+    const [hashes, licenseRows, references] = await Promise.all([
+      this.db.select().from(componentHashes).where(anyId(componentHashes.componentId, ids))
+        .orderBy(componentHashes.algorithm, componentHashes.value),
+      this.db.select({
+        componentId: componentLicenses.componentId,
+        id: licenses.id,
+        name: licenses.name,
+        url: licenses.url,
+        text: licenses.text,
+        allowed: licenses.allowed
+      }).from(componentLicenses)
+        .innerJoin(licenses, eq(licenses.id, componentLicenses.licenseId))
+        .where(anyId(componentLicenses.componentId, ids))
+        .orderBy(licenses.id),
+      this.db.select().from(componentExternalReferences).where(anyId(componentExternalReferences.componentId, ids))
+        .orderBy(componentExternalReferences.type, componentExternalReferences.url)
+    ])
+    const hashesById = Map.groupBy(hashes, row => row.componentId)
+    const licensesById = Map.groupBy(licenseRows, row => row.componentId)
+    const referencesById = Map.groupBy(references, row => row.componentId)
+
+    return id => ({
+      hashes: (hashesById.get(id) ?? []).map(({ algorithm, value }) => ({ algorithm, value })),
+      licenses: (licensesById.get(id) ?? []).map(({ componentId: _id, ...license }) => license as License),
+      externalReferences: (referencesById.get(id) ?? []).map(({ type, url }) => ({ type, url }))
+    })
+  }
+
+  /** With a system, the walk starts only if it uses the root. Scopes exist only within a system. */
+  private async canWalk(rootId: string, filters: ComponentDependencyFilters, systemId?: string): Promise<boolean> {
+    if (!filters.system) return !filters.scopes?.length
+    if (!systemId) return false
+    return await this.db.$count(systemComponents, and(
+      eq(systemComponents.systemId, systemId),
+      eq(systemComponents.componentId, rootId)
+    )) > 0
+  }
+
+  private async loadDependencies(
+    ids: Set<string>, loaded: Map<string, DependencyPathNode[]>, scopes: string[], systemId?: string
+  ): Promise<void> {
+    const missing = [...ids].filter(id => !loaded.has(id))
+    if (missing.length === 0) return
+    for (const id of missing) loaded.set(id, [])
+
+    const usage = and(
+      eq(systemComponents.componentId, components.id),
+      systemId ? eq(systemComponents.systemId, systemId) : sql`false`
+    )
+    const rows = await this.db.select({
+      parentId: componentDependencies.componentId,
+      node: { ...pathNode, scope: systemComponents.scope }
+    }).from(componentDependencies)
+      .innerJoin(components, eq(components.id, componentDependencies.dependsOnId))
+      .leftJoin(systemComponents, usage)
+      .where(and(
+        anyId(componentDependencies.componentId, missing),
+        systemId ? isNotNull(systemComponents.componentId) : undefined,
+        scopes.length > 0 ? sql`${systemComponents.scope} = any(${sql.param(scopes)}::text[])` : undefined
+      ))
+      .orderBy(components.name, components.version, components.id)
+    for (const { parentId, node } of rows) {
+      loaded.get(parentId)!.push({ ...node, scope: node.scope as DependencyScope | null })
+    }
+  }
 }
 
-function toNumber(value: unknown): number {
-  if (typeof value === 'number') return value
-  if (value && typeof value === 'object' && 'toNumber' in value && typeof value.toNumber === 'function') {
-    return value.toNumber()
+const pathNode = {
+  elementId: components.id,
+  name: components.name,
+  group: components.group,
+  version: components.version,
+  packageManager: components.packageManager,
+  purl: components.purl
+}
+
+function usageBy(system: string | undefined): SQL | undefined {
+  return and(
+    eq(systemComponents.componentId, components.id),
+    system ? sql`${systemComponents.systemId} = (select s.id from systems s where s.name = ${system})` : sql`false`
+  )
+}
+
+function matchesIdentity(identity: ComponentIdentity): SQL | undefined {
+  if (identity.purl) return eq(components.purl, identity.purl)
+  return and(
+    eq(components.version, identity.version ?? ''),
+    matchesPackage({ name: identity.name ?? '', group: identity.group, packageManager: identity.packageManager })
+  )
+}
+
+/** Every version of a package. The name alone isn't enough: @nuxt/ui and @vitest/ui are both "ui". */
+function matchesPackage(key: ComponentIdentityKey): SQL | undefined {
+  return and(
+    eq(components.name, key.name),
+    sql`coalesce(${components.group}, '') = ${key.group ?? ''}`,
+    sql`coalesce(${components.packageManager}, '') = ${key.packageManager ?? ''}`
+  )
+}
+
+function firstValue(column: typeof components.description | typeof components.purl): SQL<string | null> {
+  return sql<string | null>`(array_agg(${column} order by ${components.id}) filter (where ${column} is not null))[1]`
+}
+
+function toComponent({ row, technologyName, systemCount, scope, isDirect }: ListedComponent, related: Related): Component {
+  return {
+    name: row.name,
+    version: row.version,
+    packageManager: row.packageManager,
+    purl: row.purl,
+    cpe: row.cpe,
+    bomRef: row.bomRef,
+    type: row.type as ComponentType | null,
+    group: row.group,
+    scope: scope as DependencyScope | null,
+    isDirect,
+    ...related,
+    copyright: row.copyright,
+    supplier: row.supplier,
+    author: row.author,
+    publisher: row.publisher,
+    description: row.description,
+    homepage: row.homepage,
+    // Nothing has ever recorded these for a component.
+    releaseDate: null,
+    publishedDate: null,
+    modifiedDate: null,
+    technologyName,
+    systemCount
   }
-  return 0
+}
+
+function toGroupedVersion(component: Component): GroupedComponentVersion {
+  const { hashes: _h, copyright: _c, supplier: _s, author: _a, publisher: _p, ...version } = component
+  return version
 }

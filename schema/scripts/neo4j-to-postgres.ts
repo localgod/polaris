@@ -15,12 +15,10 @@
  * Connects with NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD and DATABASE_URL.
  */
 
-import { existsSync } from 'node:fs'
-import { loadEnvFile } from 'node:process'
 import { parseArgs } from 'node:util'
 import { getTableName } from 'drizzle-orm'
 import neo4j, { type Driver } from 'neo4j-driver'
-import { createDbConnection } from '../../server/utils/db'
+import { connectFromEnv, errorMessage } from './database'
 import { planCopy, writeCopy, type Graph } from './graph-copy'
 
 async function readGraph(driver: Driver): Promise<Graph> {
@@ -58,17 +56,14 @@ async function main(): Promise<number> {
       ignore: { type: 'string', multiple: true, default: [] }
     }
   })
-  if (existsSync('.env')) loadEnvFile('.env')
-  const url = process.env.DATABASE_URL
-  if (!url) throw new Error('DATABASE_URL is not set')
   const stewards = parseStewards(values.steward)
+  const { db, close } = connectFromEnv()
 
   const driver = neo4j.driver(
     process.env.NEO4J_URI || 'bolt://localhost:7687',
     neo4j.auth.basic(process.env.NEO4J_USERNAME || 'neo4j', process.env.NEO4J_PASSWORD || 'devpassword'),
     { disableLosslessIntegers: true }
   )
-  const { db, close } = createDbConnection(url)
   try {
     const graph = await readGraph(driver)
     console.log(`Read ${graph.nodes.length} nodes and ${graph.links.length} links from Neo4j.`)
@@ -91,8 +86,6 @@ async function main(): Promise<number> {
 }
 
 main().then((code) => { process.exitCode = code }, (error: unknown) => {
-  const { message, cause } = error as Error
-  // Drizzle puts the whole statement in the message, which can include personal data.
-  console.error(cause instanceof Error ? cause.message : message)
+  console.error(errorMessage(error))
   process.exitCode = 1
 })
