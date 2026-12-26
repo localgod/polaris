@@ -22,14 +22,16 @@ export abstract class PgRepository {
   /**
    * Record audit entries without letting a failure undo the change they describe.
    *
-   * The nested transaction is a savepoint. Without it, one failed insert would
-   * abort the whole surrounding transaction.
+   * Inside a transaction, the nested one is a savepoint. Without it, one failed
+   * insert would abort the whole surrounding transaction.
    */
-  protected async auditBestEffort(tx: DbTransaction, entries: NewAuditLog | NewAuditLog[]): Promise<void> {
+  protected async auditBestEffort(db: Db | DbTransaction, entries: NewAuditLog | NewAuditLog[]): Promise<void> {
     const values = Array.isArray(entries) ? entries : [entries]
     if (values.length === 0) return
     try {
-      await tx.transaction(async savepoint => { await savepoint.insert(auditLogs).values(values) })
+      await db.transaction(async (savepoint) => {
+        for (const batch of chunk(values)) await savepoint.insert(auditLogs).values(batch)
+      })
     } catch (err) {
       logger.error({ err, operation: values[0]!.operation }, 'Failed to write audit log — the operation it records is not affected')
     }
@@ -50,4 +52,14 @@ export function containsText(column: AnyColumn, search: string): SQL {
 
 export function toIso(value: Date | null): string | null {
   return value?.toISOString() ?? null
+}
+
+/** Match any of the ids using one array parameter, since Postgres allows at most 65,535 parameters. */
+export function anyId(column: AnyColumn, ids: string[]): SQL {
+  return sql`${column} = any(${sql.param(ids)}::uuid[])`
+}
+
+/** Split rows for multi-row inserts, for the same reason. */
+export function chunk<T>(rows: T[], size = 1000): T[][] {
+  return Array.from({ length: Math.ceil(rows.length / size) }, (_, i) => rows.slice(i * size, (i + 1) * size))
 }
