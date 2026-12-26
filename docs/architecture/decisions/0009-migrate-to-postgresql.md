@@ -37,9 +37,9 @@ Move all persistence to PostgreSQL 17, using Drizzle ORM, drizzle-kit and postgr
 
 ### Data model rules
 
-1. **A Technology always has a Component (ADR-0004).** Deleting a System keeps any component that a Technology claims, matching the existing orphan cleanup. Today the delete removes such components and can leave a Technology with none. With that path closed, a deferred constraint trigger enforces the rule.
+1. **A Technology always has a Component (ADR-0004).** Deleting a System keeps any component that a Technology claims, matching the existing orphan cleanup. Today the delete removes such components and can leave a Technology with none. With that path closed, a deferred constraint trigger enforces the rule. Linking a component that belongs to another Technology moves it, and is refused with a 409 when it is the other Technology's last one.
 2. **A Technology has at most one steward team**, stored as a nullable `technologies.steward_team_id`. This matches what the update flow already writes. The data copy must report technologies with several stewards and stop until someone picks one.
-3. **Legacy `APPROVES` data is archived, not ported.** It is copied to a read-only `approvals_history` table, and the remaining reads are removed. `TechnologyPolicy` is already authoritative (ADR-0008).
+3. **Legacy `APPROVES` data is archived, not ported.** It is copied to a read-only `approvals_history` table, and the remaining reads are removed. `TechnologyPolicy` is already authoritative (ADR-0008). The technology impact graph and a team's stewarded technologies then show the policy, or the team's exception to it, instead of the old approval.
 4. **User ids are text and can change.** Claiming an invite replaces a placeholder id, so foreign keys to `users.id` use `ON UPDATE CASCADE`. Other entities use generated UUIDs with a unique constraint on their natural key.
 5. **Text sorts by code point.** Databases use the built-in `C.UTF-8` locale, which matches Neo4j's ordering. A language-specific locale would reorder lists and shift pagination.
 

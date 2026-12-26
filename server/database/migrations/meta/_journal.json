@@ -36,6 +36,13 @@
       "when": 1798275443934,
       "tag": "0004_health_jobs",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798275693981,
+      "tag": "0005_technology_requires_component",
+      "breakpoints": true
     }
   ]
 }

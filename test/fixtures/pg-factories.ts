@@ -7,6 +7,9 @@ import type { Db } from '../../server/utils/db'
 
 type Usage = { scope?: string | null; isDirect?: boolean }
 
+/** Replaced by the first real component a spec gives the technology. */
+const standIn = (technology: string) => `stand-in-${technology}`
+
 export function factories(db: () => Db) {
   const idOf = async (table: typeof teams | typeof systems | typeof technologies, name: string) => {
     const [row] = await db().select({ id: table.id }).from(table).where(eq(table.name, name))
@@ -24,10 +27,14 @@ export function factories(db: () => Db) {
       const [row] = await db().insert(systems).values({ name, ownerTeamId }).returning()
       return row!.id
     },
+    /** Comes with a stand-in component, because a technology can't exist without one. */
     async technology(name: string, steward?: string) {
       const stewardTeamId = steward ? await idOf(teams, steward) : null
-      const [row] = await db().insert(technologies).values({ name, stewardTeamId }).returning()
-      return row!.id
+      return await db().transaction(async (tx) => {
+        const [row] = await tx.insert(technologies).values({ name, stewardTeamId }).returning()
+        await tx.insert(components).values({ name: standIn(name), version: '0.0.0', technologyId: row!.id })
+        return row!.id
+      })
     },
     /** A component named `name`, at 1.0.0 unless `values` says otherwise. */
     async component(name: string, options: Partial<typeof components.$inferInsert> & {
@@ -44,6 +51,7 @@ export function factories(db: () => Db) {
         technologyId: technology ? await idOf(technologies, technology) : null,
         ...values
       }).returning()
+      if (technology) await db().delete(components).where(eq(components.name, standIn(technology)))
       for (const [system, usage] of Object.entries(usedBy)) {
         await db().insert(systemComponents).values({
           systemId: await idOf(systems, system), componentId: row!.id, isDirect: true, ...usage
