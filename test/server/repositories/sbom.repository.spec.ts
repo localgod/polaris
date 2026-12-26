@@ -1,418 +1,213 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { eq } from 'drizzle-orm'
+import { auditLogs, componentDependencies, components, licenses, repositories, systemComponents, teamTechnologyUsage } from '../../../server/database/schema'
 import { SBOMRepository } from '../../../server/repositories/sbom.repository'
 import { ComponentRepository } from '../../../server/repositories/component.repository'
-import { getTestContext, cleanupTestData, seed, type TestContext } from '../../fixtures/neo4j-test-helper'
-import type { Session } from 'neo4j-driver'
+import type { ExtractedComponent, PersistSBOMParams } from '../../../server/types/sbom'
+import { factories } from '../../fixtures/pg-factories'
+import { getPgTestContext, truncateAll, type PgTestContext } from '../../fixtures/pg-test-helper'
 
-const PREFIX = 'test_sbom_repo_'
-let ctx: TestContext
+let ctx: PgTestContext
 let repo: SBOMRepository
-let session: Session
+const add = factories(() => ctx.db)
 
-beforeAll(async () => { ctx = await getTestContext() })
-afterAll(async () => { if (ctx.neo4jAvailable) await cleanupTestData(ctx.driver, { prefix: PREFIX }) })
-
-beforeEach(async () => {
-  if (!ctx.neo4jAvailable) return
-  await cleanupTestData(ctx.driver, { prefix: PREFIX })
-  repo = new SBOMRepository(ctx.driver)
-  session = ctx.driver.session()
+beforeAll(async () => {
+  ctx = await getPgTestContext()
+  repo = new SBOMRepository(ctx.db)
+})
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-afterEach(async () => { if (session) await session.close() })
+const URL = 'https://github.com/acme/shop'
+const purl = (name: string) => `pkg:npm/${name}@1.0.0`
+
+const extracted = (name: string, overrides: Partial<ExtractedComponent> = {}): ExtractedComponent => ({
+  name, version: '1.0.0', packageManager: 'npm', purl: purl(name), cpe: null, bomRef: purl(name), type: 'library',
+  group: null, scope: null, hashes: [], licenses: [], copyright: null, supplier: null, author: null, publisher: null,
+  homepage: null, description: null, externalReferences: [], ...overrides
+})
+
+const persist = (components: ExtractedComponent[], overrides: Partial<PersistSBOMParams> = {}) => repo.persistSBOM({
+  systemName: 'Shop', repositoryUrl: URL, format: 'cyclonedx', timestamp: new Date(), dependencies: [],
+  componentUsage: new Map(), components, ...overrides
+})
+
+const edges = async () => {
+  const byId = new Map((await ctx.db.select().from(components)).map(row => [row.id, row.name]))
+  return (await ctx.db.select().from(componentDependencies))
+    .map(edge => `${byId.get(edge.componentId)} -> ${byId.get(edge.dependsOnId)}`).sort()
+}
+
+beforeEach(async () => {
+  if (!ctx.available) return
+  await add.team('Web')
+  await add.system('Shop', 'Web')
+  await ctx.db.insert(repositories).values({ url: URL, name: 'shop' })
+})
 
 describe('SBOMRepository', () => {
   describe('[pin] persistSBOM()', () => {
-    it('should persist components and link to system', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:System { name: $sys })
-        CREATE (:Repository { url: $url, name: $repoName })
-      `, { sys: `${PREFIX}my-system`, url: `https://github.com/${PREFIX}org/repo`, repoName: `${PREFIX}repo` })
-
-      const result = await repo.persistSBOM({
-        systemName: `${PREFIX}my-system`,
-        repositoryUrl: `https://github.com/${PREFIX}org/repo`,
-        format: 'cyclonedx',
-        timestamp: new Date(),
-        dependencies: [],
-        componentUsage: new Map(),
-        components: [
-          {
-            name: `${PREFIX}lodash`, version: '4.17.21',
-            purl: `pkg:npm/${PREFIX}lodash@4.17.21`, packageManager: 'npm',
-            cpe: null, bomRef: null, type: 'library', group: null, scope: null,
-            hashes: [], licenses: [], copyright: null, supplier: null,
-            author: null, publisher: null, homepage: null, description: null,
-            externalReferences: []
-          },
-          {
-            name: `${PREFIX}express`, version: '4.18.2',
-            purl: `pkg:npm/${PREFIX}express@4.18.2`, packageManager: 'npm',
-            cpe: null, bomRef: null, type: 'library', group: null, scope: null,
-            hashes: [], licenses: [], copyright: null, supplier: null,
-            author: null, publisher: null, homepage: null, description: null,
-            externalReferences: []
-          }
-        ]
+    it('reports new components once, and counts them as updated on a re-scan', async () => {
+      const first = await persist([extracted('b'), extracted('a')])
+      expect(first).toEqual({
+        componentsAdded: 2, componentsUpdated: 0, relationshipsCreated: 2,
+        addedComponents: [{ name: 'a', version: '1.0.0', purl: purl('a') }, { name: 'b', version: '1.0.0', purl: purl('b') }]
       })
 
-      expect(result.componentsAdded + result.componentsUpdated).toBeGreaterThanOrEqual(2)
-
-      const check = await session.run(`
-        MATCH (s:System { name: $sys })-[:USES]->(c:Component)
-        WHERE c.name STARTS WITH $prefix
-        RETURN count(c) as count
-      `, { sys: `${PREFIX}my-system`, prefix: PREFIX })
-
-      expect(check.records[0].get('count').toNumber()).toBeGreaterThanOrEqual(2)
+      expect(await persist([extracted('a')])).toEqual({
+        componentsAdded: 0, componentsUpdated: 1, relationshipsCreated: 0, addedComponents: []
+      })
     })
 
-    it('should report newly-added components in addedComponents, and none on a re-scan of the same components', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:System { name: $sys })
-        CREATE (:Repository { url: $url, name: $repoName })
-      `, { sys: `${PREFIX}added-system`, url: `https://github.com/${PREFIX}org/added-repo`, repoName: `${PREFIX}added-repo` })
+    it('keeps known values that a later SBOM leaves out', async () => {
+      await persist([extracted('a', { description: 'Useful', homepage: 'https://old.example' })])
+      await persist([extracted('a', { homepage: 'https://new.example' })])
 
-      const component = {
-        name: `${PREFIX}newlib`, version: '1.0.0',
-        purl: `pkg:npm/${PREFIX}newlib@1.0.0`, packageManager: 'npm',
-        cpe: null, bomRef: null, type: 'library', group: null, scope: null,
-        hashes: [], licenses: [], copyright: null, supplier: null,
-        author: null, publisher: null, homepage: null, description: null,
-        externalReferences: []
-      }
+      expect((await ctx.db.select().from(components))[0]).toMatchObject({ description: 'Useful', homepage: 'https://new.example' })
+    })
 
-      const firstScan = await repo.persistSBOM({
-        systemName: `${PREFIX}added-system`,
-        repositoryUrl: `https://github.com/${PREFIX}org/added-repo`,
-        format: 'cyclonedx',
-        timestamp: new Date(),
-        dependencies: [],
-        componentUsage: new Map(),
-        components: [component]
+    it('identifies a component without a purl by name and version', async () => {
+      await persist([extracted('local', { purl: null, version: null, packageManager: null })])
+
+      expect((await ctx.db.select().from(components))[0]).toMatchObject({
+        purl: 'local@unknown', version: 'unknown', packageManager: 'unknown'
       })
+    })
 
-      expect(firstScan.addedComponents).toEqual([
-        { name: component.name, version: component.version, purl: component.purl }
-      ])
+    it('replaces hashes and licences, and keeps a licence decision made earlier', async () => {
+      const mit = { id: 'MIT', name: null, url: null, text: null, expression: null }
+      await persist([extracted('a', { licenses: [mit, mit], hashes: [{ algorithm: 'SHA-1', value: 'old' }] })])
+      await ctx.db.update(licenses).set({ allowed: false })
+      await persist([extracted('a', { licenses: [mit], hashes: [{ algorithm: 'SHA-1', value: 'new' }] })])
 
-      const secondScan = await repo.persistSBOM({
-        systemName: `${PREFIX}added-system`,
-        repositoryUrl: `https://github.com/${PREFIX}org/added-repo`,
-        format: 'cyclonedx',
-        timestamp: new Date(),
-        dependencies: [],
-        componentUsage: new Map(),
-        components: [component]
-      })
-
-      expect(secondScan.addedComponents).toEqual([])
-      expect(secondScan.componentsUpdated).toBeGreaterThanOrEqual(1)
+      const { data } = await new ComponentRepository(ctx.db).findAll()
+      expect(data[0]).toMatchObject({ hashes: [{ value: 'new' }], licenses: [{ id: 'MIT', allowed: false }] })
+      expect((await ctx.db.select().from(licenses))[0]).toMatchObject({ spdxId: 'MIT', osiApproved: true })
     })
   })
 
   describe('[contract] external references round trip (#1123)', () => {
-    it('should return imported external references from the list, grouped and detail reads', async () => {
-      if (!ctx.neo4jAvailable) return
-      const system = `${PREFIX}extref-system`
-      const name = `${PREFIX}extref-lib`
-      const purl = `pkg:npm/${name}@1.0.0`
-      // The URL starts with PREFIX so cleanupTestData also removes the ExternalReference node.
-      const externalReferences = [{ type: 'vcs', url: `${PREFIX}extref-repo.git` }]
-      await seed(ctx.driver, 'CREATE (:System { name: $system })', { system })
+    it('returns imported references from the list, grouped and detail reads', async () => {
+      const externalReferences = [{ type: 'vcs', url: 'https://github.com/acme/a' }]
+      await persist([extracted('a', { externalReferences })])
+      const read = new ComponentRepository(ctx.db)
 
-      await repo.persistSBOM({
-        systemName: system,
-        repositoryUrl: `https://github.com/${PREFIX}org/extref-repo`,
-        format: 'cyclonedx',
-        timestamp: new Date(),
-        dependencies: [],
-        componentUsage: new Map(),
-        components: [{
-          name, version: '1.0.0', purl, packageManager: 'npm',
-          cpe: null, bomRef: null, type: 'library', group: null, scope: null,
-          hashes: [], licenses: [], copyright: null, supplier: null,
-          author: null, publisher: null, homepage: null, description: null,
-          externalReferences
-        }]
-      })
-
-      const componentRepo = new ComponentRepository(ctx.driver)
-      const list = await componentRepo.findAll({ system })
-      const grouped = await componentRepo.findAllGrouped({ system })
-      const detail = await componentRepo.findByIdentity({ purl })
-
-      expect(list.data[0]?.externalReferences).toEqual(externalReferences)
-      expect(grouped.data[0]?.versionDetails[0]?.externalReferences).toEqual(externalReferences)
-      expect(detail?.externalReferences).toEqual(externalReferences)
+      expect((await read.findAll()).data[0]!.externalReferences).toEqual(externalReferences)
+      expect((await read.findAllGrouped()).data[0]!.versionDetails[0]!.externalReferences).toEqual(externalReferences)
+      expect((await read.findByIdentity({ purl: purl('a') }))!.externalReferences).toEqual(externalReferences)
     })
   })
 
-  describe('[pin] createComponentAddedAuditLogs()', () => {
-    it('should create one AuditLog per added component, linked to both the System and the Component', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:System { name: $sys })
-        CREATE (:Component { name: $compName, version: '1.0.0', purl: $purl })
-      `, { sys: `${PREFIX}audit-added-system`, compName: `${PREFIX}audited-comp`, purl: `pkg:npm/${PREFIX}audited-comp@1.0.0` })
-
-      await repo.createComponentAddedAuditLogs({
-        systemName: `${PREFIX}audit-added-system`,
-        userId: `${PREFIX}user1`,
-        realUserId: null,
-        components: [
-          { name: `${PREFIX}audited-comp`, version: '1.0.0', purl: `pkg:npm/${PREFIX}audited-comp@1.0.0` }
-        ]
-      })
-
-      const check = await session.run(`
-        MATCH (a:AuditLog { operation: 'ADD_COMPONENT' })-[:AUDITS]->(x)
-        WHERE a.userId = $userId
-        RETURN labels(x) AS labels, a.entityId AS entityId
-      `, { userId: `${PREFIX}user1` })
-
-      expect(check.records).toHaveLength(2)
-      const labelSets = check.records.map(r => r.get('labels'))
-      expect(labelSets).toContainEqual(['System'])
-      expect(labelSets).toContainEqual(['Component'])
-      expect(check.records[0].get('entityId')).toBe(`pkg:npm/${PREFIX}audited-comp@1.0.0`)
-    })
-
-    it('should do nothing when components is empty', async () => {
-      if (!ctx.neo4jAvailable) return
-      await expect(
-        repo.createComponentAddedAuditLogs({
-          systemName: `${PREFIX}nonexistent-system`,
-          userId: `${PREFIX}user1`,
-          realUserId: null,
-          components: []
-        })
-      ).resolves.not.toThrow()
-    })
-  })
-
-  describe('[contract] isDirect on USES edges via persistSBOM()', () => {
-    it('should set isDirect=true on USES edges for direct dependencies', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      await seed(ctx.driver, `
-        CREATE (:System { name: $sys })
-        CREATE (:Repository { url: $url, name: $repoName })
-      `, {
-        sys: `${PREFIX}direct-system`,
-        url: `https://github.com/${PREFIX}org/direct-repo`,
-        repoName: `${PREFIX}direct-repo`,
-      })
-
-      const refA = `pkg:npm/${PREFIX}direct-comp-a@1.0.0`
-      const refB = `pkg:npm/${PREFIX}direct-comp-b@1.0.0`
-
-      await repo.persistSBOM({
-        systemName: `${PREFIX}direct-system`,
-        repositoryUrl: `https://github.com/${PREFIX}org/direct-repo`,
-        format: 'cyclonedx',
-        timestamp: new Date(),
-        dependencies: [
-          { ref: refA, dependsOn: [refB] },
-          { ref: refB, dependsOn: [] },
-        ],
+  describe('[contract] isDirect on usage via persistSBOM()', () => {
+    it('stores the scope and directness computed for each component', async () => {
+      await persist([extracted('a'), extracted('b')], {
         componentUsage: new Map([
-          [refA, { bomRef: refA, scope: 'required', isDirect: true }],
-          [refB, { bomRef: refB, scope: 'runtime', isDirect: false }],
-        ]),
-        components: [
-          {
-            name: `${PREFIX}direct-comp-a`, version: '1.0.0',
-            purl: refA, packageManager: 'npm', bomRef: refA,
-            cpe: null, type: 'library', group: null, scope: null,
-            hashes: [], licenses: [], copyright: null, supplier: null,
-            author: null, publisher: null, homepage: null, description: null,
-            externalReferences: [],
-          },
-          {
-            name: `${PREFIX}direct-comp-b`, version: '1.0.0',
-            purl: refB, packageManager: 'npm', bomRef: refB,
-            cpe: null, type: 'library', group: null, scope: null,
-            hashes: [], licenses: [], copyright: null, supplier: null,
-            author: null, publisher: null, homepage: null, description: null,
-            externalReferences: [],
-          },
-        ],
+          [purl('a'), { bomRef: purl('a'), scope: 'required', isDirect: true }],
+          [purl('b'), { bomRef: purl('b'), scope: 'runtime', isDirect: false }]
+        ])
       })
 
-      const check = await session.run(`
-        MATCH (s:System { name: $sys })-[r:USES]->(c:Component)
-        WHERE c.purl STARTS WITH $prefix
-        RETURN r.isDirect AS isDirect, r.scope AS scope, c.purl AS purl
-        ORDER BY c.purl
-      `, { sys: `${PREFIX}direct-system`, prefix: `pkg:npm/${PREFIX}` })
-
-      expect(check.records).toHaveLength(2)
-      const byPurl = Object.fromEntries(check.records.map(r => [r.get('purl'), { isDirect: r.get('isDirect'), scope: r.get('scope') }]))
-      expect(byPurl[refA]).toEqual({ isDirect: true, scope: 'required' })
-      expect(byPurl[refB]).toEqual({ isDirect: false, scope: 'runtime' })
+      const { data } = await new ComponentRepository(ctx.db).findAll({ system: 'Shop' })
+      expect(data).toMatchObject([
+        { name: 'a', scope: 'required', isDirect: true }, { name: 'b', scope: 'runtime', isDirect: false }
+      ])
     })
   })
 
-  describe('[contract] DEPENDS_ON edges via persistSBOM()', () => {
-    it('should create DEPENDS_ON edges between components', async () => {
-      if (!ctx.neo4jAvailable) return
+  describe('[contract] dependencies via persistSBOM()', () => {
+    it('stores dependencies once, and skips references it cannot resolve', async () => {
+      const dependencies = [
+        { ref: purl('a'), dependsOn: [purl('b'), purl('b'), 'missing'] }, { ref: 'missing', dependsOn: [purl('a')] }
+      ]
+      await persist([extracted('a'), extracted('b')], { dependencies })
+      await persist([extracted('a'), extracted('b')], { dependencies })
 
-      await seed(ctx.driver, `
-        CREATE (:System { name: $sys })
-        CREATE (:Repository { url: $url, name: $repoName })
-      `, {
-        sys: `${PREFIX}dep-system`,
-        url: `https://github.com/${PREFIX}org/dep-repo`,
-        repoName: `${PREFIX}dep-repo`,
-      })
-
-      const purlA = `pkg:npm/${PREFIX}comp-a@1.0.0`
-      const purlB = `pkg:npm/${PREFIX}comp-b@1.0.0`
-
-      await repo.persistSBOM({
-        systemName: `${PREFIX}dep-system`,
-        repositoryUrl: `https://github.com/${PREFIX}org/dep-repo`,
-        format: 'cyclonedx',
-        timestamp: new Date(),
-        dependencies: [{ ref: purlA, dependsOn: [purlB] }],
-        componentUsage: new Map(),
-        components: [
-          {
-            name: `${PREFIX}comp-a`, version: '1.0.0',
-            purl: purlA, packageManager: 'npm', bomRef: purlA,
-            cpe: null, type: 'library', group: null, scope: null,
-            hashes: [], licenses: [], copyright: null, supplier: null,
-            author: null, publisher: null, homepage: null, description: null,
-            externalReferences: [],
-          },
-          {
-            name: `${PREFIX}comp-b`, version: '1.0.0',
-            purl: purlB, packageManager: 'npm', bomRef: purlB,
-            cpe: null, type: 'library', group: null, scope: null,
-            hashes: [], licenses: [], copyright: null, supplier: null,
-            author: null, publisher: null, homepage: null, description: null,
-            externalReferences: [],
-          },
-        ],
-      })
-
-      const check = await session.run(`
-        MATCH (a:Component { purl: $purlA })-[r:DEPENDS_ON]->(b:Component { purl: $purlB })
-        RETURN count(r) AS count
-      `, { purlA, purlB })
-
-      expect(check.records[0].get('count').toNumber()).toBe(1)
+      expect(await edges()).toEqual(['a -> b'])
     })
 
-    it('should silently skip unresolvable bomRefs in dependencies', async () => {
-      if (!ctx.neo4jAvailable) return
-
-      await seed(ctx.driver, `
-        CREATE (:System { name: $sys })
-        CREATE (:Repository { url: $url, name: $repoName })
-      `, {
-        sys: `${PREFIX}skip-system`,
-        url: `https://github.com/${PREFIX}org/skip-repo`,
-        repoName: `${PREFIX}skip-repo`,
-      })
-
-      // dependencies reference bomRefs that don't exist — should not throw
-      await expect(
-        repo.persistSBOM({
-          systemName: `${PREFIX}skip-system`,
-          repositoryUrl: `https://github.com/${PREFIX}org/skip-repo`,
-          format: 'cyclonedx',
-          timestamp: new Date(),
-          dependencies: [{ ref: `${PREFIX}nonexistent`, dependsOn: [`${PREFIX}also-nonexistent`] }],
-          componentUsage: new Map(),
-          components: [],
-        })
-      ).resolves.not.toThrow()
+    it('accepts an SBOM with no components or dependencies', async () => {
+      await expect(persist([])).resolves.toMatchObject({ componentsAdded: 0 })
     })
 
-    it('should do nothing when dependencies array is empty', async () => {
-      if (!ctx.neo4jAvailable) return
+    it('resolves references only within the SBOM being imported (ADR-0009)', async () => {
+      await persist([extracted('other', { bomRef: 'SPDXRef-1' })])
+      await persist([extracted('a', { bomRef: 'SPDXRef-2' })], { dependencies: [{ ref: 'SPDXRef-2', dependsOn: ['SPDXRef-1'] }] })
 
-      await seed(ctx.driver, `
-        CREATE (:System { name: $sys })
-        CREATE (:Repository { url: $url, name: $repoName })
-      `, {
-        sys: `${PREFIX}empty-dep-system`,
-        url: `https://github.com/${PREFIX}org/empty-dep-repo`,
-        repoName: `${PREFIX}empty-dep-repo`,
-      })
-
-      await expect(
-        repo.persistSBOM({
-          systemName: `${PREFIX}empty-dep-system`,
-          repositoryUrl: `https://github.com/${PREFIX}org/empty-dep-repo`,
-          format: 'cyclonedx',
-          timestamp: new Date(),
-          dependencies: [],
-          componentUsage: new Map(),
-          components: [],
-        })
-      ).resolves.not.toThrow()
+      expect(await edges()).toEqual([])
     })
   })
 
-  describe('[pin] createAuditLog()', () => {
-    it('should create an AuditLog node linked to the System', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:System { name: $sys })
-      `, { sys: `${PREFIX}audit-system` })
+  describe('[contract] import is atomic and safe to run concurrently (ADR-0009)', () => {
+    it('stores nothing when any part fails', async () => {
+      // Postgres rejects NUL characters, so this fails after the components are written.
+      const bad = extracted('b', { hashes: [{ algorithm: 'SHA-1', value: 'bad\u0000' }] })
+      await expect(persist([extracted('a'), bad])).rejects.toThrow()
 
-      await repo.createAuditLog({
-        systemName: `${PREFIX}audit-system`,
-        userId: `${PREFIX}user1`,
-        format: 'cyclonedx',
-        componentsAdded: 3,
-        componentsUpdated: 1,
-        realUserId: null
-      })
-
-      const check = await session.run(`
-        MATCH (a:AuditLog)-[:AUDITS]->(s:System { name: $sys })
-        WHERE a.userId = $userId
-        RETURN a
-      `, { sys: `${PREFIX}audit-system`, userId: `${PREFIX}user1` })
-
-      expect(check.records.length).toBe(1)
-      const node = check.records[0].get('a').properties
-      expect(node.operation).toBe('IMPORT_SBOM')
-      expect(node.entityType).toBe('System')
+      expect(await ctx.db.$count(components)).toBe(0)
+      expect(await ctx.db.$count(systemComponents)).toBe(0)
+      expect((await ctx.db.select().from(repositories))[0]!.lastSbomScanAt).toBeNull()
     })
 
-    it('should store metadata as parseable JSON', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:System { name: $sys })
-      `, { sys: `${PREFIX}audit-json-system` })
+    it('merges a component listed twice', async () => {
+      const result = await persist(
+        [extracted('a', { bomRef: 'one', description: 'Kept' }), extracted('a', { bomRef: 'two' }), extracted('b')],
+        {
+          componentUsage: new Map([
+            ['one', { bomRef: 'one', scope: 'runtime', isDirect: true }], ['two', { bomRef: 'two', scope: 'dev', isDirect: false }]
+          ]),
+          dependencies: [{ ref: 'one', dependsOn: [purl('b')] }, { ref: purl('b'), dependsOn: ['two'] }]
+        }
+      )
 
-      await repo.createAuditLog({
-        systemName: `${PREFIX}audit-json-system`,
-        userId: `${PREFIX}user2`,
-        format: 'spdx',
-        componentsAdded: 5,
-        componentsUpdated: 2,
-        realUserId: null
-      })
+      expect(result.componentsAdded).toBe(2)
+      expect(await edges()).toEqual(['a -> b', 'b -> a'])
+      const [a] = (await new ComponentRepository(ctx.db).findAll({ system: 'Shop' })).data
+      expect(a).toMatchObject({ description: 'Kept', scope: 'runtime', isDirect: true })
+    })
 
-      const check = await session.run(`
-        MATCH (a:AuditLog)-[:AUDITS]->(s:System { name: $sys })
-        WHERE a.userId = $userId
-        RETURN a.metadata as metadata
-      `, { sys: `${PREFIX}audit-json-system`, userId: `${PREFIX}user2` })
+    it('imports overlapping SBOMs at the same time without deadlocking', async () => {
+      const names = Array.from({ length: 200 }, (_, i) => `c${i}`)
+      const imports = Array.from({ length: 6 }, (_, i) => `S${i}`)
+      for (const name of imports) await add.system(name)
 
-      expect(check.records.length).toBe(1)
-      const parsed = JSON.parse(check.records[0].get('metadata'))
-      expect(parsed.format).toBe('spdx')
-      expect(parsed.added).toBe(5)
-      expect(parsed.updated).toBe(2)
+      await Promise.all(imports.map((systemName, i) => persist(
+        (i % 2 ? names : names.toReversed()).map(name => extracted(name)), { systemName }
+      )))
+
+      expect(await ctx.db.$count(components)).toBe(200)
+      expect(await ctx.db.$count(systemComponents)).toBe(1200)
+    }, 20_000)
+  })
+
+  describe('[pin] persistSBOM() side effects', () => {
+    it('refreshes team usage and the scan time', async () => {
+      const technologyId = await add.technology('React')
+      await add.system('Blog', 'Web')
+      await add.component('react', { usedBy: { Blog: {} } })
+      await ctx.db.update(components).set({ technologyId })
+      const timestamp = new Date('2026-01-01T00:00:00Z')
+
+      await persist([extracted('react')], { timestamp })
+
+      expect(await ctx.db.select().from(teamTechnologyUsage)).toMatchObject([{ technologyId, systemCount: 2 }])
+      const [repository] = await ctx.db.select().from(repositories).where(eq(repositories.url, URL))
+      expect(repository!.lastSbomScanAt).toEqual(timestamp)
+    })
+  })
+
+  describe('[pin] audit entries', () => {
+    it('records the import and each added component', async () => {
+      await repo.createAuditLog({ systemName: 'Shop', userId: 'u', format: 'spdx', componentsAdded: 5, componentsUpdated: 2 })
+      await repo.createComponentAddedAuditLogs({ systemName: 'Shop', userId: 'u', components: [{ name: 'a', version: null, purl: null }] })
+      await repo.createComponentAddedAuditLogs({ systemName: 'Shop', userId: 'u', components: [] })
+
+      expect(await ctx.db.select().from(auditLogs).orderBy(auditLogs.timestamp)).toMatchObject([
+        { operation: 'IMPORT_SBOM', entityType: 'System', entityId: 'Shop', metadata: { format: 'spdx', added: 5, updated: 2 } },
+        { operation: 'ADD_COMPONENT', entityType: 'Component', entityId: 'a@unknown', newStatus: 'Shop' }
+      ])
     })
   })
 })

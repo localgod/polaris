@@ -16,7 +16,7 @@ Five MCP servers are configured in `.mcp.json`:
 | ------ | ------- |
 | `local-model` | Local Qwen3 14B served by Ollama on the host (`host.docker.internal:11434`) — offloads mechanical tasks (lint, docs, commit/PR text, Cypher drafting, snippet review) so the main model doesn't burn context on raw tool output. Test diagnosis is *not* handled here — see `test-runner` under Agents below |
 | `code-review-graph` | Persistent Tree-sitter–derived knowledge graph of this repo — structural code search, impact analysis, and review context, cheaper and more accurate than Grep/Read for "who calls/imports/tests this" questions |
-| `neo4j` | Direct Bolt connection to the live application database (`bolt://localhost:7687`) — raw Cypher access for exploring or mutating actual `Technology`/`Component`/`Team`/... data, distinct from the code-review-graph's internal graph |
+| `neo4j` | Direct Bolt connection to the former database (`bolt://localhost:7687`). The application uses PostgreSQL now (ADR-0009), so this only shows old data |
 | `chrome-devtools` | Google's Chrome DevTools MCP — drives a real headless Chromium binary (Playwright's, resolved at launch by `.claude/mcp/chrome-devtools.sh`) via accessibility-tree snapshots for clicking, filling forms, and navigating, plus DevTools protocol tools: network request inspection, performance traces, console output. Default choice for verifying a UI change actually works end-to-end (e.g. a modal save button) instead of trusting a code read alone |
 | `nuxt-ui` | Official remote Nuxt UI MCP server (`https://ui.nuxt.com/mcp`, HTTP, no auth) — live component/composable API docs (props, slots, events), examples, icon search and migration guides for `@nuxt/ui` v4 |
 
@@ -43,11 +43,11 @@ that is a fallback only, never the default.**
 
 ### neo4j
 
-Direct Cypher access to the live application database (real data, not the code graph) — use it to explore or validate data without writing a throwaway script:
+Direct Cypher access to the former database, for checking the data that `npm run db:copy` copies. It does **not** show what the application reads or writes. For that, query PostgreSQL (`DATABASE_URL`):
 
 | Tool | Use when |
 | ---- | -------- |
-| `execute_query` | Run an arbitrary read/write Cypher query against the live DB |
+| `execute_query` | Run an arbitrary read/write Cypher query against the old DB |
 | `create_node` | Create a single node (e.g. seeding/fixing data by hand) |
 | `create_relationship` | Create a single relationship between existing nodes |
 

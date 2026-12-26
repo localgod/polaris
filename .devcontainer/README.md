@@ -1,10 +1,10 @@
 # Dev Container Setup
 
-This project uses a dev container with a local Neo4j instance for development.
+This project uses a dev container with a local PostgreSQL instance for development.
 
 ## Automatic Setup
 
-Neo4j is a service in the same compose project as the dev container, so opening
+PostgreSQL is a service in the same compose project as the dev container, so opening
 the container starts it — `postCreateCommand` does not.
 
 `postCreateCommand` (`scripts/post-create.sh`) then:
@@ -20,11 +20,16 @@ the container starts it — `postCreateCommand` does not.
 The Claude Code CLI comes from the `claude-code` devcontainer feature. MCP servers
 are registered in the project's `.mcp.json`, not by the script.
 
-This ensures Neo4j is always running when you start working.
+PostgreSQL is then running, but empty. Create the tables with `npm run db:migrate`, and add
+sample teams with `npm run seed`.
 
 ## Services
 
-### Neo4j Database
+### Neo4j Database (former)
+
+The application no longer uses it. It is here so that `npm run db:copy` can copy your existing
+data to PostgreSQL ([ADR-0009](../docs/architecture/decisions/0009-migrate-to-postgresql.md)).
+The Neo4j sections below only matter for that.
 
 - **Version**: 5.26 Community Edition (pinned in `docker-compose.yml`)
 - **HTTP Port**: 7474 (Neo4j Browser)
@@ -35,8 +40,7 @@ This ensures Neo4j is always running when you start working.
 
 ### PostgreSQL Database
 
-Not used by the application yet. It is here for the migration described in
-[ADR-0009](../docs/architecture/decisions/0009-migrate-to-postgresql.md).
+The application's database. It connects with `DATABASE_URL` from `.env`.
 
 - **Version**: 17
 - **Port**: 5432, published on localhost only
@@ -55,7 +59,7 @@ Once the dev container is running, access the Neo4j Browser at:
 
 ### Connection Details
 
-The application connects to Neo4j using these environment variables (from `.env`):
+`npm run db:copy` connects to Neo4j using these environment variables (from `.env`):
 ```
 NEO4J_URI=bolt://localhost:7687
 NEO4J_USERNAME=neo4j

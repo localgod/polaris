@@ -1,577 +1,235 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { eq } from 'drizzle-orm'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { auditLogs, components, policyExceptions, systems, technologies, versionConstraints, versionConstraintTechnologies } from '../../../server/database/schema'
 import { TechnologyRepository } from '../../../server/repositories/technology.repository'
-import { getTestContext, cleanupTestData, seed, type TestContext } from '../../fixtures/neo4j-test-helper'
-import type { Session } from 'neo4j-driver'
+import { factories } from '../../fixtures/pg-factories'
+import { getPgTestContext, truncateAll, type PgTestContext } from '../../fixtures/pg-test-helper'
 
-const PREFIX = 'test_tech_repo_'
-let ctx: TestContext
+let ctx: PgTestContext
 let repo: TechnologyRepository
-let session: Session
+const add = factories(() => ctx.db)
 
-beforeAll(async () => { ctx = await getTestContext() })
-afterAll(async () => { if (ctx.neo4jAvailable) await cleanupTestData(ctx.driver, { prefix: PREFIX }) })
-
-beforeEach(async () => {
-  if (!ctx.neo4jAvailable) return
-  await cleanupTestData(ctx.driver, { prefix: PREFIX })
-  repo = new TechnologyRepository(ctx.driver)
-  session = ctx.driver.session()
+beforeAll(async () => {
+  ctx = await getPgTestContext()
+  repo = new TechnologyRepository(ctx.db)
+})
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
 })
 
-afterEach(async () => { if (session) await session.close() })
+const actor = { userId: 'u', realUserId: null }
+const create = (values: Partial<Parameters<TechnologyRepository['createFromComponent']>[0]> = {}) => repo.createFromComponent({
+  name: 'Vue', type: 'framework', domain: null, vendor: '', ownerTeam: null, componentName: 'vue', componentPackageManager: 'npm', ...actor, ...values
+})
+const claimedBy = async (technology: string) => {
+  const rows = await ctx.db.select({ name: components.name, version: components.version }).from(components)
+    .innerJoin(technologies, eq(technologies.id, components.technologyId)).where(eq(technologies.name, technology))
+  return rows.map(row => `${row.name}@${row.version}`).sort()
+}
 
 describe('TechnologyRepository', () => {
-  describe('[pin] findAll()', () => {
-    it('should return technologies', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Technology { name: $t1, type: 'library', domain: 'developer-tooling' })
-        CREATE (:Technology { name: $t2, type: 'framework', domain: 'framework' })
-      `, { t1: `${PREFIX}TypeScript`, t2: `${PREFIX}Nuxt` })
+  describe('[contract] a technology always has a component (ADR-0004)', () => {
+    it('is enforced by the database', async () => {
+      await expect(ctx.db.insert(technologies).values({ name: 'Empty' })).rejects.toMatchObject({ cause: { code: '23514' } })
 
-      const { data } = await repo.findAll()
-      const test = data.filter(t => t.name.startsWith(PREFIX))
-
-      expect(test.length).toBeGreaterThanOrEqual(2)
-    })
-  })
-
-  describe('[pin] findByName()', () => {
-    it('should return null for non-existent technology', async () => {
-      if (!ctx.neo4jAvailable) return
-      expect(await repo.findByName(`${PREFIX}nonexistent`)).toBeNull()
+      await add.technology('Vue')
+      const only = await add.component('vue', { technology: 'Vue' })
+      await expect(ctx.db.update(components).set({ technologyId: null }).where(eq(components.id, only))).rejects.toThrow()
+      await expect(ctx.db.delete(components).where(eq(components.id, only))).rejects.toThrow()
+      expect(await claimedBy('Vue')).toEqual(['vue@1.0.0'])
     })
 
-    it('should return technology with details', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $name, type: 'platform', domain: 'data-platform', vendor: 'Neo4j Inc.' })
-        CREATE (team:Team { name: $team })
-        CREATE (team)-[:STEWARDED_BY]->(t)
-      `, { name: `${PREFIX}Neo4j`, team: `${PREFIX}Platform` })
+    it('holds when two transactions each remove one of the last two components', async () => {
+      await add.technology('Vue')
+      const ids = [await add.component('a', { technology: 'Vue' }), await add.component('b', { technology: 'Vue' })]
 
-      const tech = await repo.findByName(`${PREFIX}Neo4j`)
+      const results = await Promise.allSettled(ids.map(id => ctx.db.delete(components).where(eq(components.id, id))))
 
-      expect(tech).not.toBeNull()
-      expect(tech!.name).toBe(`${PREFIX}Neo4j`)
-      expect(tech!.type).toBe('platform')
-      expect(tech!.domain).toBe('data-platform')
-      expect(tech!.stewardTeamName).toBe(`${PREFIX}Platform`)
+      expect(results.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected'])
+      expect(await claimedBy('Vue')).toHaveLength(1)
     })
   })
 
   describe('[contract] createFromComponent()', () => {
-    it('should create a Technology and link every unlinked Component sharing componentName', async () => {
-      if (!ctx.neo4jAvailable) return
-      const componentName = `${PREFIX}react`
-      await seed(ctx.driver, `
-        CREATE (:Component { purl: $purl1, name: $componentName, version: '18.2.0', packageManager: 'npm' })
-        CREATE (:Component { purl: $purl2, name: $componentName, version: '17.0.0', packageManager: 'npm' })
-      `, { purl1: `pkg:npm/${componentName}@18.2.0`, purl2: `pkg:npm/${componentName}@17.0.0`, componentName })
+    it('claims every unclaimed version of the package', async () => {
+      await add.team('Web')
+      await add.component('vue')
+      await add.component('vue', { version: '3.0.0' })
 
-      const name = await repo.createFromComponent({
-        name: `${PREFIX}React`,
-        type: 'framework',
-        domain: 'framework',
-        vendor: 'Meta',
-        ownerTeam: null,
-        componentName,
-        componentPackageManager: 'npm',
-        userId: 'test-user'
-      })
+      expect(await create({ ownerTeam: 'Web' })).toBe('Vue')
 
-      expect(name).toBe(`${PREFIX}React`)
-
-      const { records } = await session.run(
-        `MATCH (c:Component {name: $componentName})-[:IS_VERSION_OF]->(t:Technology {name: $name}) RETURN count(c) AS linked`,
-        { componentName, name: `${PREFIX}React` }
-      )
-      expect(records[0]!.get('linked').toNumber()).toBe(2)
+      expect(await claimedBy('Vue')).toEqual(['vue@1.0.0', 'vue@3.0.0'])
+      expect(await repo.findOwnerTeam('Vue')).toEqual({ name: 'Vue', ownerTeam: 'Web' })
+      expect(await ctx.db.select().from(auditLogs)).toMatchObject([
+        { operation: 'CREATE', entityType: 'Technology', entityId: 'Vue', changes: { componentName: { before: null, after: 'vue' } } }
+      ])
     })
 
-    it('should throw when no unlinked component matches componentName', async () => {
-      if (!ctx.neo4jAvailable) return
+    it('fails without creating anything when no unclaimed component matches', async () => {
+      await expect(create()).rejects.toMatchObject({ statusCode: 404 })
 
-      await expect(repo.createFromComponent({
-        name: `${PREFIX}Ghost`,
-        type: 'framework',
-        domain: null,
-        vendor: null,
-        ownerTeam: null,
-        componentName: `${PREFIX}nonexistent`,
-        userId: 'test-user'
-      })).rejects.toMatchObject({ statusCode: 404 })
-
-      expect(await repo.exists(`${PREFIX}Ghost`)).toBe(false)
+      await add.technology('Existing')
+      await add.component('vue', { technology: 'Existing' })
+      await expect(create()).rejects.toMatchObject({ statusCode: 404 })
+      expect(await repo.exists('Vue')).toBe(false)
     })
 
-    it('should throw when the only matching component is already linked to another Technology', async () => {
-      if (!ctx.neo4jAvailable) return
-      const componentName = `${PREFIX}vue`
-      await seed(ctx.driver, `
-        CREATE (c:Component { purl: $purl, name: $componentName, version: '3.4.0', packageManager: 'npm' })
-        CREATE (existing:Technology { name: $existingTech, type: 'framework' })
-        CREATE (c)-[:IS_VERSION_OF]->(existing)
-      `, { purl: `pkg:npm/${componentName}@3.4.0`, componentName, existingTech: `${PREFIX}Vue` })
+    it('leaves packages with the same name in another scope alone', async () => {
+      await add.component('ui', { group: '@nuxt' })
+      const other = await add.component('ui', { group: '@vitest', purl: 'pkg:npm/%40vitest/ui@1.0.0' })
+      await create({ name: 'Nuxt UI', componentName: 'ui', componentGroup: '@nuxt' })
 
-      await expect(repo.createFromComponent({
-        name: `${PREFIX}VueDuplicate`,
-        type: 'framework',
-        domain: null,
-        vendor: null,
-        ownerTeam: null,
-        componentName,
-        componentPackageManager: 'npm',
-        userId: 'test-user'
-      })).rejects.toMatchObject({ statusCode: 404 })
-    })
-
-    it('should not cross-link unrelated components that share a bare name but differ in group', async () => {
-      if (!ctx.neo4jAvailable) return
-      const componentName = `${PREFIX}ui`
-      await seed(ctx.driver, `
-        CREATE (:Component { purl: $purl1, name: $componentName, version: '4.10.0', packageManager: 'npm', group: '@nuxt' })
-        CREATE (:Component { purl: $purl2, name: $componentName, version: '4.1.10', packageManager: 'npm', group: '@vitest' })
-      `, { purl1: `pkg:npm/%40nuxt/${componentName}@4.10.0`, purl2: `pkg:npm/%40vitest/${componentName}@4.1.10`, componentName })
-
-      await repo.createFromComponent({
-        name: `${PREFIX}NuxtUI`,
-        type: 'library',
-        domain: null,
-        vendor: null,
-        ownerTeam: null,
-        componentName,
-        componentGroup: '@nuxt',
-        componentPackageManager: 'npm',
-        userId: 'test-user'
-      })
-
-      const { records } = await session.run(
-        `MATCH (c:Component {name: $componentName})-[:IS_VERSION_OF]->(t:Technology {name: $name}) RETURN c.group AS group`,
-        { componentName, name: `${PREFIX}NuxtUI` }
-      )
-      expect(records).toHaveLength(1)
-      expect(records[0]!.get('group')).toBe('@nuxt')
-    })
-  })
-
-  describe('[pin] findExistingApproval()', () => {
-    it('should return null when no APPROVES relationship exists', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Technology { name: $tech, type: 'library', domain: 'developer-tooling' })
-        CREATE (:Team { name: $team })
-      `, { tech: `${PREFIX}TypeScript`, team: `${PREFIX}Architects` })
-
-      const result = await repo.findExistingApproval(`${PREFIX}TypeScript`, `${PREFIX}Architects`, null)
-
-      expect(result).toBeNull()
-    })
-
-    it('should return { time, notes } when a blanket APPROVES relationship exists', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library', domain: 'developer-tooling' })
-        CREATE (team:Team { name: $team })
-        CREATE (team)-[:APPROVES { time: $time, notes: $notes }]->(t)
-      `, {
-        tech: `${PREFIX}TypeScript`,
-        team: `${PREFIX}Architects`,
-        time: '2024-01-15',
-        notes: 'Approved after review'
-      })
-
-      const result = await repo.findExistingApproval(`${PREFIX}TypeScript`, `${PREFIX}Architects`, null)
-
-      expect(result).not.toBeNull()
-      expect(result!.time).toBe('2024-01-15')
-      expect(result!.notes).toBe('Approved after review')
-    })
-
-    it('should return null when only a different environment approval exists', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library', domain: 'developer-tooling' })
-        CREATE (team:Team { name: $team })
-        CREATE (team)-[:APPROVES { time: 'invest', environment: 'dev' }]->(t)
-      `, { tech: `${PREFIX}TypeScript`, team: `${PREFIX}Architects` })
-
-      const result = await repo.findExistingApproval(`${PREFIX}TypeScript`, `${PREFIX}Architects`, 'prod')
-
-      expect(result).toBeNull()
-    })
-  })
-
-  describe('[pin] findOwnerTeam()', () => {
-    it('should return null for unknown technology', async () => {
-      if (!ctx.neo4jAvailable) return
-      await expect(repo.findOwnerTeam(`${PREFIX}missing`)).resolves.toBeNull()
-    })
-
-    it('should return deterministic owner team when stewarded', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library' })
-        CREATE (a:Team { name: $a })
-        CREATE (b:Team { name: $b })
-        CREATE (b)-[:STEWARDED_BY]->(t)
-        CREATE (a)-[:STEWARDED_BY]->(t)
-      `, { tech: `${PREFIX}owner-tech`, a: `${PREFIX}A-Team`, b: `${PREFIX}B-Team` })
-
-      const result = await repo.findOwnerTeam(`${PREFIX}owner-tech`)
-      expect(result).toEqual({ name: `${PREFIX}owner-tech`, ownerTeam: `${PREFIX}A-Team` })
-    })
-  })
-
-  describe('[pin] findForRadar()', () => {
-    it('should include the active org policy time and id', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library', domain: 'app' })
-        MERGE (o:Organization { name: 'default' })
-        CREATE (o)-[:SETS]->(:TechnologyPolicy { id: $policyId, status: 'active', time: 'tolerate' })-[:GOVERNS]->(t)
-      `, { tech: `${PREFIX}radar-tech`, policyId: `${PREFIX}radar-policy` })
-
-      const rows = await repo.findForRadar()
-      const row = rows.find(r => r.name === `${PREFIX}radar-tech`)
-
-      expect(row).toBeDefined()
-      expect(row!.policyTime).toBe('tolerate')
-      expect(row!.policyId).toBe(`${PREFIX}radar-policy`)
-    })
-  })
-
-  describe('[pin] update() and delete()', () => {
-    it('should update an existing technology', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Technology { name: $name, type: 'library', domain: null, vendor: null })
-      `, { name: `${PREFIX}update-tech` })
-
-      const updated = await repo.update({
-        name: `${PREFIX}update-tech`,
-        type: 'framework',
-        domain: 'frontend',
-        vendor: 'Vue',
-        ownerTeam: null,
-        lastReviewed: null,
-        userId: 'user-1',
-        realUserId: null,
-        changes: {
-          type: { before: 'library', after: 'framework' },
-        },
-      })
-
-      expect(updated).toBe(`${PREFIX}update-tech`)
-      const tech = await repo.findByName(`${PREFIX}update-tech`)
-      expect(tech!.type).toBe('framework')
-    })
-
-    it('should throw 404 when updating missing technology', async () => {
-      if (!ctx.neo4jAvailable) return
-      await expect(repo.update({
-        name: `${PREFIX}missing-tech`,
-        type: 'library',
-        domain: null,
-        vendor: null,
-        ownerTeam: null,
-        lastReviewed: null,
-        userId: 'user-1',
-        realUserId: null,
-        changes: {},
-      })).rejects.toMatchObject({ statusCode: 404 })
-    })
-
-    it('should delete technology', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `CREATE (:Technology { name: $name, type: 'library' })`, { name: `${PREFIX}delete-tech` })
-
-      await repo.delete(`${PREFIX}delete-tech`, 'user-1', {})
-      await expect(repo.exists(`${PREFIX}delete-tech`)).resolves.toBe(false)
+      expect((await ctx.db.select().from(components).where(eq(components.id, other)))[0]!.technologyId).toBeNull()
     })
   })
 
   describe('[contract] link operations', () => {
-    it('linkComponent should connect named component version', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Technology { name: $tech, type: 'library' })
-        CREATE (:Component { name: $comp, version: '1.2.3' })
-      `, { tech: `${PREFIX}link-tech`, comp: `${PREFIX}link-comp` })
-
-      const result = await repo.linkComponent({
-        technologyName: `${PREFIX}link-tech`,
-        componentName: `${PREFIX}link-comp`,
-        componentVersion: '1.2.3',
-        userId: 'user-1',
-      })
-
-      expect(result.componentVersion).toBe('1.2.3')
+    beforeEach(async () => {
+      if (!ctx.available) return
+      await add.system('Shop')
+      await add.system('Blog')
+      await add.technology('Vue')
+      await add.component('vue', { usedBy: { Shop: {} } })
+      await add.component('vue', { version: '3.0.0', usedBy: { Blog: {}, Shop: {} } })
     })
 
-    it('linkComponentByPurl should return affected systems', async () => {
-      if (!ctx.neo4jAvailable) return
-      const purl = `pkg:npm/${PREFIX}purl-comp@2.0.0`
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library' })
-        CREATE (c:Component { name: $comp, version: '2.0.0', purl: $purl })
-        CREATE (s:System { name: $sys })
-        CREATE (s)-[:USES]->(c)
-      `, { tech: `${PREFIX}purl-tech`, comp: `${PREFIX}purl-comp`, purl, sys: `${PREFIX}sys` })
-
-      const result = await repo.linkComponentByPurl({
-        technologyName: `${PREFIX}purl-tech`,
-        purl,
-        userId: 'user-1',
-      })
-
-      expect(result.purl).toBe(purl)
-      expect(result.affectedSystems).toContain(`${PREFIX}sys`)
+    it('links one version', async () => {
+      const identity = { componentName: 'vue', componentVersion: '1.0.0', componentPackageManager: 'npm' }
+      expect(await repo.linkComponent({ technologyName: 'Vue', ...identity, ...actor })).toEqual({ technologyName: 'Vue', componentName: 'vue', componentVersion: '1.0.0' })
+      expect(await claimedBy('Vue')).toContain('vue@1.0.0')
+      await expect(repo.linkComponent({ technologyName: 'Nope', ...identity, ...actor })).rejects.toThrow()
     })
 
-    it('linkComponentsByName should link all matching components', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library' })
-        CREATE (c1:Component { name: $comp, version: '1.0.0' })
-        CREATE (c2:Component { name: $comp, version: '2.0.0' })
-        CREATE (s:System { name: $sys1 })-[:USES]->(c1)
-        CREATE (s2:System { name: $sys2 })-[:USES]->(c2)
-      `, {
-        tech: `${PREFIX}bulk-tech`,
-        comp: `${PREFIX}bulk-comp`,
-        sys1: `${PREFIX}sys-1`,
-        sys2: `${PREFIX}sys-2`,
-      })
-
-      const result = await repo.linkComponentsByName({
-        technologyName: `${PREFIX}bulk-tech`,
-        componentName: `${PREFIX}bulk-comp`,
-        userId: 'user-1',
-      })
-
-      expect(result.count).toBe(2)
-      expect(result.affectedSystems.length).toBeGreaterThanOrEqual(1)
+    it('links by purl and returns the systems affected', async () => {
+      expect(await repo.linkComponentByPurl({ technologyName: 'Vue', purl: 'pkg:npm/vue@3.0.0', ...actor }))
+        .toEqual({ technologyName: 'Vue', name: 'vue', purl: 'pkg:npm/vue@3.0.0', affectedSystems: ['Blog', 'Shop'] })
+      await expect(repo.linkComponentByPurl({ technologyName: 'Vue', purl: 'pkg:npm/x@1', ...actor })).rejects.toMatchObject({ statusCode: 404 })
     })
 
-    it('linkComponentsByName should not cross-link unrelated components that share a bare name but differ in group', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library' })
-        CREATE (:Component { name: $comp, version: '4.10.0', packageManager: 'npm', group: '@nuxt' })
-        CREATE (:Component { name: $comp, version: '4.1.10', packageManager: 'npm', group: '@vitest' })
-      `, { tech: `${PREFIX}scoped-tech`, comp: `${PREFIX}ui` })
+    it('links every version by name once, and audits it', async () => {
+      const link = () => repo.linkComponentsByName({ technologyName: 'Vue', componentName: 'vue', componentPackageManager: 'npm', ...actor })
 
-      const result = await repo.linkComponentsByName({
-        technologyName: `${PREFIX}scoped-tech`,
-        componentName: `${PREFIX}ui`,
-        componentGroup: '@nuxt',
-        componentPackageManager: 'npm',
-        userId: 'user-1',
-      })
-
-      expect(result.count).toBe(1)
-
-      const { records } = await session.run(
-        `MATCH (c:Component {name: $comp})-[:IS_VERSION_OF]->(t:Technology {name: $tech}) RETURN c.group AS group`,
-        { comp: `${PREFIX}ui`, tech: `${PREFIX}scoped-tech` }
-      )
-      expect(records).toHaveLength(1)
-      expect(records[0]!.get('group')).toBe('@nuxt')
+      expect(await link()).toEqual({ technologyName: 'Vue', name: 'vue', count: 2, affectedSystems: ['Blog', 'Shop'] })
+      await expect(link()).rejects.toMatchObject({ statusCode: 404 })
+      expect(await ctx.db.select().from(auditLogs)).toMatchObject([
+        { operation: 'LINK', entityType: 'TechnologyComponent', entityId: 'Vue', entityLabel: 'vue -> Vue', userId: 'u' }
+      ])
     })
 
-    it('linkComponentsByName should create a LINK AuditLog entry', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library' })
-        CREATE (c:Component { name: $comp, version: '1.0.0' })
-        CREATE (s:System { name: $sys })-[:USES]->(c)
-      `, { tech: `${PREFIX}audit-link-tech`, comp: `${PREFIX}audit-link-comp`, sys: `${PREFIX}audit-link-sys` })
+    it('moves a component, but never the last one of another technology', async () => {
+      await add.technology('Other')
+      await add.component('a', { technology: 'Other' })
+      await add.component('b', { technology: 'Other' })
+      const move = (name: string) => repo.linkComponentByPurl({ technologyName: 'Vue', purl: `pkg:npm/${name}@1.0.0`, ...actor })
 
-      await repo.linkComponentsByName({
-        technologyName: `${PREFIX}audit-link-tech`,
-        componentName: `${PREFIX}audit-link-comp`,
-        userId: `${PREFIX}user1`,
-      })
-
-      const check = await session.run(`
-        MATCH (a:AuditLog { operation: 'LINK', entityType: 'TechnologyComponent' })-[:AUDITS]->(t:Technology { name: $tech })
-        WHERE a.userId = $userId
-        RETURN a
-      `, { tech: `${PREFIX}audit-link-tech`, userId: `${PREFIX}user1` })
-
-      expect(check.records).toHaveLength(1)
+      await move('a')
+      await expect(move('b')).rejects.toMatchObject({ statusCode: 409 })
+      expect(await claimedBy('Other')).toEqual(['b@1.0.0'])
     })
   })
 
-  describe('[pin] getGraph()', () => {
-    it('should return null for non-existent technology', async () => {
-      if (!ctx.neo4jAvailable) return
-      expect(await repo.getGraph(`${PREFIX}nonexistent`)).toBeNull()
-    })
-
-    it('should return an empty array when the technology exists but no system uses it', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `CREATE (:Technology { name: $tech, type: 'library' })`, { tech: `${PREFIX}unused-tech` })
-
-      expect(await repo.getGraph(`${PREFIX}unused-tech`)).toEqual([])
-    })
-
-    it('should deduplicate versions in use by a system', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library' })
-        CREATE (c1:Component { name: $comp, version: '1.0.0' })-[:IS_VERSION_OF]->(t)
-        CREATE (c2:Component { name: $comp, version: '2.0.0' })-[:IS_VERSION_OF]->(t)
-        CREATE (s:System { name: $sys })-[:USES]->(c1)
-        CREATE (s)-[:USES]->(c2)
-      `, { tech: `${PREFIX}versions-tech`, comp: `${PREFIX}versions-comp`, sys: `${PREFIX}versions-sys` })
-
-      const rows = await repo.getGraph(`${PREFIX}versions-tech`)
-
-      expect(rows).toHaveLength(1)
-      expect(rows![0]!.versions.sort()).toEqual(['1.0.0', '2.0.0'])
-    })
-
-    it('should deterministically pin one owning team when a system somehow has more than one OWNS edge', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library' })
-        CREATE (c:Component { name: $comp, version: '1.0.0' })-[:IS_VERSION_OF]->(t)
-        CREATE (a:Team { name: $a })
-        CREATE (b:Team { name: $b })
-        CREATE (s:System { name: $sys })-[:USES]->(c)
-        CREATE (b)-[:OWNS]->(s)
-        CREATE (a)-[:OWNS]->(s)
-      `, {
-        tech: `${PREFIX}multi-owns-tech`,
-        comp: `${PREFIX}multi-owns-comp`,
-        a: `${PREFIX}A-Team`,
-        b: `${PREFIX}B-Team`,
-        sys: `${PREFIX}multi-owns-sys`,
+  describe('[contract] getGraph() resolution', () => {
+    const except = async (policyId: string, scopeName: string, time: string, environment: string | null = null) => {
+      await ctx.db.insert(policyExceptions).values({
+        policyId, time, scopeName, environment, scope: 'team', reason: 'r', approver: 'a', expiresAt: new Date(Date.now() + 60_000)
       })
+    }
+    const times = async () => (await repo.getGraph('Vue'))!.map(row => [row.systemName, row.approved, row.time])
 
-      const rows1 = await repo.getGraph(`${PREFIX}multi-owns-tech`)
-      const rows2 = await repo.getGraph(`${PREFIX}multi-owns-tech`)
+    beforeEach(async () => {
+      if (!ctx.available) return
+      await add.team('Web')
+      await add.system('Dev', 'Web')
+      await add.system('Prod', 'Web')
+      await ctx.db.update(systems).set({ environment: 'dev' }).where(eq(systems.name, 'Dev'))
+      await ctx.db.update(systems).set({ environment: 'prod' }).where(eq(systems.name, 'Prod'))
+      await add.technology('Vue')
+      await add.component('vue', { technology: 'Vue', usedBy: { Dev: {}, Prod: {} } })
+    })
 
-      expect(rows1![0]!.ownerTeamName).toBe(`${PREFIX}A-Team`)
-      expect(rows2![0]!.ownerTeamName).toBe(`${PREFIX}A-Team`)
+    it('is not approved when nothing was decided', async () => {
+      expect(await times()).toEqual([['Dev', false, null], ['Prod', false, null]])
+    })
+
+    it('uses the owning team, not another team', async () => {
+      const policy = await add.policy('Vue', 'tolerate')
+      await except(policy, 'Other', 'eliminate')
+      expect(await times()).toEqual([['Dev', true, 'tolerate'], ['Prod', true, 'tolerate']])
+    })
+
+    it('prefers a decision for the environment over a general one', async () => {
+      const policy = await add.policy('Vue', 'tolerate')
+      await except(policy, 'Web', 'eliminate', 'prod')
+      await except(policy, 'Web', 'invest')
+      expect(await times()).toEqual([['Dev', true, 'invest'], ['Prod', true, 'eliminate']])
     })
   })
 
-  describe('[contract] getGraph() approval resolution', () => {
-    it('should resolve the TIME from the system\'s OWNING team, not an unrelated approving team', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library' })
-        CREATE (c:Component { name: $comp, version: '1.0.0' })-[:IS_VERSION_OF]->(t)
-        CREATE (owningTeam:Team { name: $owningTeam })
-        CREATE (otherTeam:Team { name: $otherTeam })
-        CREATE (s:System { name: $sys, environment: 'prod' })-[:USES]->(c)
-        CREATE (owningTeam)-[:OWNS]->(s)
-        CREATE (owningTeam)-[:APPROVES { time: 'tolerate' }]->(t)
-        CREATE (otherTeam)-[:APPROVES { time: 'eliminate' }]->(t)
-      `, {
-        tech: `${PREFIX}owning-team-tech`,
-        comp: `${PREFIX}owning-team-comp`,
-        owningTeam: `${PREFIX}owning-team`,
-        otherTeam: `${PREFIX}other-team`,
-        sys: `${PREFIX}owning-team-sys`,
-      })
+  describe('[pin] reads', () => {
+    it('lists technologies with their steward and counts', async () => {
+      await add.team('Web')
+      await add.technology('Vue', 'Web')
+      await add.component('a', { technology: 'Vue' })
+      await add.component('b', { technology: 'Vue' })
+      await add.technology('React')
+      const names = async (...args: Parameters<TechnologyRepository['findAll']>) => (await repo.findAll(...args)).data.map(row => row.name)
 
-      const rows = await repo.getGraph(`${PREFIX}owning-team-tech`)
-      const row = rows!.find(r => r.systemName === `${PREFIX}owning-team-sys`)
-
-      expect(row).toBeDefined()
-      expect(row!.ownerTeamName).toBe(`${PREFIX}owning-team`)
-      expect(row!.approved).toBe(true)
-      expect(row!.time).toBe('tolerate')
+      expect((await repo.findAll()).data[1]).toMatchObject({ name: 'Vue', stewardTeamName: 'Web', componentCount: 2, constraintCount: 0 })
+      expect(await names({ sortBy: 'name', sortOrder: 'desc' })).toEqual(['Vue', 'React'])
+      expect(await names(undefined, 50, 0, ' vu ')).toEqual(['Vue'])
+      expect(await repo.findAll(undefined, 1, 5)).toEqual({ data: [], total: 2 })
+      expect(await repo.findForRadar()).toMatchObject([{ name: 'React', policyTime: null }, { name: 'Vue' }])
     })
 
-    it('should return approved=false and time=null when the owning team has no APPROVES edge at all', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library' })
-        CREATE (c:Component { name: $comp, version: '1.0.0' })-[:IS_VERSION_OF]->(t)
-        CREATE (owningTeam:Team { name: $owningTeam })
-        CREATE (s:System { name: $sys })-[:USES]->(c)
-        CREATE (owningTeam)-[:OWNS]->(s)
-      `, {
-        tech: `${PREFIX}gap-tech`,
-        comp: `${PREFIX}gap-comp`,
-        owningTeam: `${PREFIX}gap-team`,
-        sys: `${PREFIX}gap-sys`,
+    it('shows who uses each version, and the constraints', async () => {
+      await add.system('Shop')
+      const technologyId = await add.technology('Vue')
+      await add.component('vue', { technology: 'Vue', usedBy: { Shop: { isDirect: false } } })
+      await add.component('vue', { version: '3.0.0', technology: 'Vue', usedBy: { Shop: {} } })
+      const [constraint] = await ctx.db.insert(versionConstraints)
+        .values({ name: 'c', severity: 'error', scope: 'organization', status: 'active', versionRange: '>=3' }).returning()
+      await ctx.db.insert(versionConstraintTechnologies).values({ constraintId: constraint!.id, technologyId })
+
+      expect(await repo.findByName('Vue')).toMatchObject({
+        components: [
+          { version: '1.0.0', isDirect: false, systems: [{ name: 'Shop', isDirect: false }] },
+          { version: '3.0.0', isDirect: true, systems: [{ name: 'Shop', isDirect: true }] }
+        ],
+        systems: [{ name: 'Shop', isDirect: true }],
+        constraints: [{ name: 'c', severity: 'error', versionRange: '>=3', status: 'active' }]
       })
-
-      const rows = await repo.getGraph(`${PREFIX}gap-tech`)
-      const row = rows!.find(r => r.systemName === `${PREFIX}gap-sys`)
-
-      expect(row).toBeDefined()
-      expect(row!.approved).toBe(false)
-      expect(row!.time).toBeNull()
-    })
-
-    it('should prefer an environment-specific approval over a blanket one, and fall back to blanket when no environment-specific approval exists', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (t:Technology { name: $tech, type: 'library' })
-        CREATE (c:Component { name: $comp, version: '1.0.0' })-[:IS_VERSION_OF]->(t)
-        CREATE (team:Team { name: $team })
-        CREATE (prodSys:System { name: $prodSys, environment: 'prod' })-[:USES]->(c)
-        CREATE (devSys:System { name: $devSys, environment: 'dev' })-[:USES]->(c)
-        CREATE (team)-[:OWNS]->(prodSys)
-        CREATE (team)-[:OWNS]->(devSys)
-        CREATE (team)-[:APPROVES { time: 'eliminate', environment: 'prod' }]->(t)
-        CREATE (team)-[:APPROVES { time: 'invest' }]->(t)
-      `, {
-        tech: `${PREFIX}env-tech`,
-        comp: `${PREFIX}env-comp`,
-        team: `${PREFIX}env-team`,
-        prodSys: `${PREFIX}env-prod-sys`,
-        devSys: `${PREFIX}env-dev-sys`,
-      })
-
-      const rows = await repo.getGraph(`${PREFIX}env-tech`)
-      const prodRow = rows!.find(r => r.systemName === `${PREFIX}env-prod-sys`)
-      const devRow = rows!.find(r => r.systemName === `${PREFIX}env-dev-sys`)
-
-      expect(prodRow!.time).toBe('eliminate')
-      expect(devRow!.time).toBe('invest')
+      expect(await repo.findByName('Nope')).toBeNull()
+      expect((await repo.getGraph('Vue'))![0]!.versions).toEqual(['1.0.0', '3.0.0'])
+      await add.technology('Unused')
+      expect(await repo.getGraph('Unused')).toEqual([])
+      expect(await repo.getGraph('Nope')).toBeNull()
     })
   })
 
-  describe('[pin] upsertApproval()', () => {
-    it('should create and then update approval for same environment', async () => {
-      if (!ctx.neo4jAvailable) return
-      await seed(ctx.driver, `
-        CREATE (:Technology { name: $tech, type: 'library' })
-        CREATE (:Team { name: $team })
-      `, { tech: `${PREFIX}approve-tech`, team: `${PREFIX}approve-team` })
-
-      const created = await repo.upsertApproval({
-        technologyName: `${PREFIX}approve-tech`,
-        teamName: `${PREFIX}approve-team`,
-        time: 'invest',
-        notes: 'initial',
-        environment: 'prod',
-        userId: 'user-1',
-        realUserId: null,
-        changes: { time: { before: null, after: 'invest' } },
+  describe('[pin] update() and delete()', () => {
+    it('replaces the fields but keeps the review date unless given', async () => {
+      await add.team('Web')
+      await add.technology('Vue', 'Web')
+      const update = (values: object) => repo.update({
+        name: 'Vue', type: 'library', domain: null, vendor: null, ownerTeam: 'Web', lastReviewed: null, changes: {}, ...actor, ...values
       })
+      await update({ lastReviewed: '2026-01-02' })
+      await update({ ownerTeam: null })
 
-      const updated = await repo.upsertApproval({
-        technologyName: `${PREFIX}approve-tech`,
-        teamName: `${PREFIX}approve-team`,
-        time: 'tolerate',
-        notes: 'updated',
-        environment: 'prod',
-        userId: 'user-1',
-        realUserId: null,
-        changes: { time: { before: 'invest', after: 'tolerate' } },
-      })
+      expect(await repo.findByName('Vue')).toMatchObject({ type: 'library', lastReviewed: '2026-01-02', stewardTeamName: null })
+      await expect(update({ name: 'Nope' })).rejects.toMatchObject({ statusCode: 404 })
+    })
 
-      expect(created.time).toBe('invest')
-      expect(updated.time).toBe('tolerate')
+    it('deletes a technology and releases its components', async () => {
+      await add.technology('Vue')
+      const id = await add.component('vue', { technology: 'Vue' })
+      await repo.delete('Vue', 'u', {})
+
+      expect(await repo.exists('Vue')).toBe(false)
+      expect((await ctx.db.select().from(components).where(eq(components.id, id)))[0]!.technologyId).toBeNull()
+      expect(await ctx.db.$count(auditLogs, eq(auditLogs.operation, 'DELETE'))).toBe(1)
     })
   })
 })

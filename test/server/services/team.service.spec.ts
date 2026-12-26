@@ -37,9 +37,6 @@ describe('TeamService', () => {
       vi.mocked(TeamRepository.prototype.findUsage).mockResolvedValue({
         team: 'Platform', usage: [], summary: { totalTechnologies: 0, compliant: 0, unapproved: 0, violations: 0, migrationNeeded: 0 }
       })
-      vi.mocked(TeamRepository.prototype.findApprovals).mockResolvedValue({
-        team: 'Platform', technologyApprovals: []
-      })
     })
 
     it('should return team when found', async () => {
@@ -58,7 +55,7 @@ describe('TeamService', () => {
       expect(TeamRepository.prototype.findUsage).not.toHaveBeenCalled()
     })
 
-    it('should merge used technologies (not already stewarded) and approvals into the team', async () => {
+    it('should merge used technologies (not already stewarded) into the team', async () => {
       vi.mocked(TeamRepository.prototype.findByName).mockResolvedValue({
         ...mockTeam,
         technologies: [{ name: 'React', type: 'framework', timeCategory: 'invest', relationship: 'Steward' }]
@@ -71,19 +68,12 @@ describe('TeamService', () => {
         ],
         summary: { totalTechnologies: 2, compliant: 1, unapproved: 1, violations: 0, migrationNeeded: 0 }
       })
-      vi.mocked(TeamRepository.prototype.findApprovals).mockResolvedValue({
-        team: 'Platform',
-        technologyApprovals: [{ technology: 'React', type: 'framework', vendor: null, time: 'invest', approvedAt: '2024-01-15', deprecatedAt: null, eolDate: null, migrationTarget: null, notes: null, approvedBy: 'jsf' }]
-      })
 
       const result = await service.findByName('Platform')
 
       expect(result!.technologies).toEqual([
         { name: 'React', type: 'framework', timeCategory: 'invest', relationship: 'Steward' },
         { name: 'Node.js', type: 'runtime', timeCategory: null, relationship: 'User' }
-      ])
-      expect(result!.approvals).toEqual([
-        { technologyName: 'React', timeCategory: 'invest', approvedAt: '2024-01-15', approvedBy: 'jsf' }
       ])
     })
   })
@@ -231,23 +221,6 @@ describe('TeamService', () => {
   })
 
   describe('[pin] query methods', () => {
-    it('findApprovals returns data from repository', async () => {
-      vi.mocked(TeamRepository.prototype.findApprovals).mockResolvedValue({
-        team: 'Platform',
-        technologyApprovals: [],
-      })
-
-      const result = await service.findApprovals('Platform')
-
-      expect(result.team).toBe('Platform')
-    })
-
-    it('findApprovals wraps repository errors as 404', async () => {
-      vi.mocked(TeamRepository.prototype.findApprovals).mockRejectedValue(new Error('missing'))
-
-      await expect(service.findApprovals('Missing')).rejects.toMatchObject({ statusCode: 404 })
-    })
-
     it('findConstraints delegates to repository', async () => {
       vi.mocked(TeamRepository.prototype.findConstraints).mockResolvedValue({
         team: 'Platform',

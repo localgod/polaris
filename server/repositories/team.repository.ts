@@ -1,16 +1,12 @@
-import { BaseRepository } from './base.repository'
-import type { Record as Neo4jRecord } from 'neo4j-driver'
-import { buildOrderByClause, type SortParams, type SortConfig } from '../utils/sorting'
+import { and, asc, count, eq, inArray, isNotNull, isNull, max, sql, type SQL } from 'drizzle-orm'
+import type { PgColumn, PgTable } from 'drizzle-orm/pg-core'
+import {
+  repositories, systemRepositories, systems, teamManagers, teamMembers, teams, technologies, users, versionConstraints, versionConstraintTeams
+} from '../database/schema'
 import { buildCreateChanges } from '../utils/audit-diff'
-
-const teamSortConfig: SortConfig = {
-  allowedFields: {
-    name: 't.name',
-    responsibilityArea: 't.responsibilityArea',
-    memberCount: 'memberCount'
-  },
-  defaultOrderBy: 't.name ASC'
-}
+import type { SortParams } from '../utils/sorting'
+import { containsText, orderByFrom, BaseRepository, toIso } from './base.repository'
+import { activeException, activeWaiver, complianceViolationKey, licenseViolationKey } from './governance-sql'
 
 export interface Team {
   name: string
@@ -23,7 +19,6 @@ export interface Team {
   members?: TeamMember[]
   systems?: TeamSystemRef[]
   technologies?: TeamTechnologyRef[]
-  approvals?: TeamApprovalRef[]
 }
 
 export interface TeamMember {
@@ -43,31 +38,6 @@ export interface TeamTechnologyRef {
   type: string | null
   timeCategory: string | null
   relationship: 'Steward' | 'User'
-}
-
-export interface TeamApprovalRef {
-  technologyName: string
-  timeCategory: string | null
-  approvedAt: string | null
-  approvedBy: string | null
-}
-
-export interface TechnologyApproval {
-  technology: string
-  type: string | null
-  vendor: string | null
-  time: string | null
-  approvedAt: string | null
-  deprecatedAt: string | null
-  eolDate: string | null
-  migrationTarget: string | null
-  notes: string | null
-  approvedBy: string | null
-}
-
-export interface TeamApprovalsResult {
-  team: string
-  technologyApprovals: TechnologyApproval[]
 }
 
 export interface TeamConstraint {
@@ -144,414 +114,329 @@ export interface ApprovalStatus {
   }
 }
 
-/**
- * Repository for team-related data access
- */
+
+// See the note in user.repository.ts on why "teams"."id" is written out.
+const technologyCount = sql<number>`(select count(*)::int from technologies x where x.steward_team_id = "teams"."id")`
+const systemCount = sql<number>`(select count(*)::int from systems x where x.owner_team_id = "teams"."id")`
+const memberCount = sql<number>`(select count(*)::int from team_members x where x.team_id = "teams"."id")`
+
+const sortable = { name: teams.name, responsibilityArea: teams.responsibilityArea, memberCount }
+
+type CreateParams = {
+  name: string
+  email: string | null
+  responsibilityArea: string | null
+  userId: string
+  realUserId?: string | null
+}
+type UpdateParams = {
+  name: string
+  newName: string
+  email: string | null
+  responsibilityArea: string | null
+  changedFields: string[]
+  changes: Record<string, { before: unknown; after: unknown }>
+  userId: string
+  realUserId?: string | null
+}
+type Changes = UpdateParams['changes']
+
 export class TeamRepository extends BaseRepository {
-  /**
-   * Find all teams with their counts
-   * 
-   * @returns Array of teams
-   */
   async findAll(sort?: SortParams, limit = 50, offset = 0, search?: string): Promise<{ data: Team[]; total: number }> {
-    const query = await loadQuery('teams/find-all.cypher')
-    const orderBy = buildOrderByClause(sort || {}, teamSortConfig)
-    const finalQuery = injectOrderBy(query, orderBy)
-    const { records } = await this.executeQuery(finalQuery, { limit, offset, search: search || null })
+    const rows = await this.db.select({
+      name: teams.name,
+      email: teams.email,
+      responsibilityArea: teams.responsibilityArea,
+      technologyCount,
+      systemCount,
+      memberCount,
+      total: sql<number>`(count(*) over ())::int`
+    }).from(teams)
+      .where(search ? containsText(teams.name, search) : undefined)
+      .orderBy(orderByFrom(sort ?? {}, sortable, asc(teams.name)), teams.name)
+      .limit(limit)
+      .offset(offset)
 
-    const total = records.length > 0 ? records[0]!.get('total').toNumber() : 0
-    return { data: records.map(record => this.mapToTeam(record)), total }
+    return { data: rows.map(({ total: _total, ...team }) => team), total: rows[0]?.total ?? 0 }
   }
 
-  /**
-   * Find a team by name with detailed counts
-   * 
-   * @param name - Team name
-   * @returns Team or null if not found
-   */
   async findByName(name: string): Promise<Team | null> {
-    const query = await loadQuery('teams/find-by-name.cypher')
-    const { records } = await this.executeQuery(query, { name })
-    
-    if (records.length === 0) {
-      return null
-    }
-    
-    const team = records[0]!.get('team')
+    const [team] = await this.db.select({
+      id: teams.id,
+      name: teams.name,
+      email: teams.email,
+      responsibilityArea: teams.responsibilityArea,
+      technologyCount,
+      systemCount,
+      memberCount,
+      usedTechnologyCount: sql<number>`(
+        select count(distinct c.technology_id)::int from systems s
+        join system_components u on u.system_id = s.id join components c on c.id = u.component_id
+        where s.owner_team_id = "teams"."id"
+      )`
+    }).from(teams).where(eq(teams.name, name))
+    if (!team) return null
+    const { id, ...summary } = team
+
+    const [owned, members, stewarded] = await Promise.all([
+      this.db.select({ name: systems.name, businessCriticality: systems.businessCriticality, environment: systems.environment })
+        .from(systems).where(eq(systems.ownerTeamId, id)).orderBy(systems.name),
+      this.db.select({ name: users.name, email: users.email, managerId: teamManagers.userId }).from(teamMembers)
+        .innerJoin(users, eq(users.id, teamMembers.userId))
+        .leftJoin(teamManagers, and(eq(teamManagers.userId, users.id), eq(teamManagers.teamId, id)))
+        .where(and(eq(teamMembers.teamId, id), isNotNull(users.name)))
+        .orderBy(users.name, users.id),
+      this.db.execute<{ name: string; type: string | null; time: string | null }>(sql`
+        select tech.name, tech.type, coalesce(e.time, p.time) as time
+        from technologies tech
+        left join technology_policies p on p.technology_id = tech.id and p.status = 'active'
+        left join lateral ${activeException({
+          policyId: sql`p.id`, scope: 'team', scopeName: sql`${name}`, environment: sql`null`
+        })} e on true
+        where tech.steward_team_id = ${id}
+        order by tech.name
+      `)
+    ])
     return {
-      name: team.name,
-      email: team.email,
-      responsibilityArea: team.responsibilityArea,
-      technologyCount: this.toNumber(team.technologyCount),
-      systemCount: this.toNumber(team.systemCount),
-      usedTechnologyCount: this.toNumber(team.usedTechnologyCount),
-      memberCount: this.toNumber(team.memberCount),
-      members: (team.members as Array<{ name: string | null; email: string | null; isManager: boolean }>)
-        .filter(m => m.name)
-        .map(m => ({ name: m.name!, email: m.email!, role: m.isManager ? 'Manager' as const : 'Member' as const })),
-      systems: (team.systems as Array<{ name: string | null; businessCriticality: string | null; environment: string | null }>)
-        .filter(s => s.name)
-        .map(s => ({ name: s.name!, businessCriticality: s.businessCriticality, environment: s.environment })),
-      technologies: (team.stewardedTechnologies as Array<{ name: string | null; type: string | null; timeCategory: string | null }>)
-        .filter(t => t.name)
-        .map(t => ({ name: t.name!, type: t.type, timeCategory: t.timeCategory, relationship: 'Steward' as const }))
+      ...summary,
+      systems: owned,
+      members: members.map(member => ({ name: member.name!, email: member.email!, role: member.managerId ? 'Manager' : 'Member' })),
+      technologies: stewarded.map(({ name, type, time }) => ({ name, type, timeCategory: time, relationship: 'Steward' }))
     }
   }
-  
-  /**
-   * Convert Neo4j Integer to JavaScript number
-   */
-  private toNumber(value: unknown): number {
-    if (value === null || value === undefined) return 0
-    if (typeof value === 'number') return value
-    if (typeof value === 'object' && 'toNumber' in value) {
-      return (value as { toNumber: () => number }).toNumber()
-    }
-    return 0
+
+  async findAllNames(): Promise<string[]> {
+    const rows = await this.db.select({ name: teams.name }).from(teams).orderBy(teams.name)
+    return rows.map(row => row.name)
   }
 
-  /**
-   * Create a new team
-   *
-   * @param params - Team creation parameters
-   * @returns Created team name
-   */
-  async create(params: {
-    name: string
-    email: string | null
-    responsibilityArea: string | null
-    userId: string
-    realUserId?: string | null
-  }): Promise<string> {
-    const query = await loadQuery('teams/create.cypher')
-    const changes = JSON.stringify(buildCreateChanges({
-      name: params.name,
-      email: params.email,
-      responsibilityArea: params.responsibilityArea,
-    }))
-    const { records } = await this.executeQuery(query, params)
-    const name = records[0]!.get('name')
-
-    await this.attachAuditLogBestEffort('teams/attach-audit-log.cypher', {
-      name,
-      operation: 'CREATE',
-      changedFields: ['name', 'email', 'responsibilityArea'],
-      changes,
-      userId: params.userId,
-      realUserId: params.realUserId ?? null
-    })
-
-    return name
-  }
-
-  /**
-   * Update a team
-   *
-   * @param params - Team update parameters
-   * @returns Updated team name
-   */
-  async update(params: {
-    name: string
-    newName: string
-    email: string | null
-    responsibilityArea: string | null
-    changedFields: string[]
-    changes: Record<string, { before: unknown; after: unknown }>
-    userId: string
-    realUserId?: string | null
-  }): Promise<string> {
-    const query = await loadQuery('teams/update.cypher')
-    const { records } = await this.executeQuery(query, params)
-    if (records.length === 0) {
-      throw new Error(`Team '${params.name}' not found`)
-    }
-    const name = records[0]!.get('name')
-
-    await this.attachAuditLogBestEffort('teams/attach-audit-log.cypher', {
-      name,
-      operation: 'UPDATE',
-      changedFields: params.changedFields,
-      changes: JSON.stringify(params.changes),
-      userId: params.userId,
-      realUserId: params.realUserId ?? null
-    })
-
-    return name
-  }
-
-  /**
-   * Check if a team exists
-   * 
-   * @param name - Team name
-   * @returns True if team exists
-   */
   async exists(name: string): Promise<boolean> {
-    const query = await loadQuery('teams/check-exists.cypher')
-    const { records } = await this.executeQuery(query, { name })
-    
-    return records.length > 0
+    return await this.db.$count(teams, eq(teams.name, name)) > 0
   }
 
-  /**
-   * Count systems owned by a team
-   * 
-   * @param name - Team name
-   * @returns Number of owned systems
-   */
-  async countOwnedSystems(name: string): Promise<number> {
-    const query = await loadQuery('teams/count-owned-systems.cypher')
-    const { records } = await this.executeQuery(query, { name })
-    
-    return records[0]?.get('systemCount').toNumber() || 0
-  }
-
-  /**
-   * Technologies with no STEWARDED_BY team and Systems with no
-   * OWNS team — a small sample of each, for a "needs attention" view.
-   */
-  async findStewardshipGaps(): Promise<StewardshipGaps> {
-    const query = await loadQuery('teams/stewardship-gaps.cypher')
-    const { records } = await this.executeQuery(query, {})
-    const record = records[0]
-
-    return {
-      unstewardedTechnologies: record?.get('unstewardedTechnologies').toNumber() || 0,
-      sampleTechnologies: (record?.get('sampleTechnologies') || []) as string[],
-      unownedSystems: record?.get('unownedSystems').toNumber() || 0,
-      sampleSystems: (record?.get('sampleSystems') || []) as string[]
-    }
-  }
-
-  /**
-   * Delete a team and all its relationships
-   * 
-   * @param name - Team name
-   */
-  /**
-   * The audit-log attach must happen BEFORE the delete — once the Team node
-   * is gone there's nothing left to link an :AUDITS relationship to. Still
-   * best-effort: a failure here is logged and the delete proceeds regardless.
-   */
-  async delete(name: string, userId: string, changes: Record<string, { before: unknown; after: unknown }>, realUserId?: string | null): Promise<void> {
-    await this.attachAuditLogBestEffort('teams/attach-audit-log.cypher', {
-      name,
-      operation: 'DELETE',
-      changedFields: [],
-      changes: JSON.stringify(changes),
-      userId,
-      realUserId: realUserId ?? null
+  async create(params: CreateParams): Promise<string> {
+    const { name, email, responsibilityArea } = params
+    return await this.db.transaction(async (tx) => {
+      await tx.insert(teams).values({ name, email, responsibilityArea })
+      await this.auditBestEffort(tx, {
+        ...auditFields(name, params),
+        operation: 'CREATE',
+        changedFields: ['name', 'email', 'responsibilityArea'],
+        changes: buildCreateChanges({ name, email, responsibilityArea })
+      })
+      return name
     })
+  }
 
-    const query = await loadQuery('teams/delete.cypher')
-    await this.executeQuery(query, { name })
+  async update(params: UpdateParams): Promise<string> {
+    return await this.db.transaction(async (tx) => {
+      const [updated] = await tx.update(teams)
+        .set({ name: params.newName, email: params.email, responsibilityArea: params.responsibilityArea })
+        .where(eq(teams.name, params.name))
+        .returning({ name: teams.name })
+      if (!updated) throw new Error(`Team '${params.name}' not found`)
+
+      await this.auditBestEffort(tx, {
+        ...auditFields(updated.name, params),
+        operation: 'UPDATE',
+        changedFields: params.changedFields,
+        changes: params.changes
+      })
+      return updated.name
+    })
+  }
+
+  /** Memberships are removed with the team. Its systems and technologies stay, without an owner or steward. */
+  async delete(name: string, userId: string, changes: Changes, realUserId?: string | null): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const deleted = await tx.delete(teams).where(eq(teams.name, name)).returning({ id: teams.id })
+      if (deleted.length === 0) return
+      await this.auditBestEffort(tx, { ...auditFields(name, { userId, realUserId }), operation: 'DELETE', changes })
+    })
+  }
+
+  async countOwnedSystems(name: string): Promise<number> {
+    const [row] = await this.db.select({ total: count() }).from(systems)
+      .innerJoin(teams, eq(teams.id, systems.ownerTeamId))
+      .where(eq(teams.name, name))
+    return row!.total
+  }
+
+  async ownsSystem(teamNames: string[], systemName: string): Promise<boolean> {
+    const rows = await this.db.select({ id: systems.id }).from(systems)
+      .innerJoin(teams, eq(teams.id, systems.ownerTeamId))
+      .where(and(eq(systems.name, systemName), inArray(teams.name, teamNames)))
+    return rows.length > 0
+  }
+
+  async stewardsTechnology(teamNames: string[], technologyName: string): Promise<boolean> {
+    const rows = await this.db.select({ id: technologies.id }).from(technologies)
+      .innerJoin(teams, eq(teams.id, technologies.stewardTeamId))
+      .where(and(eq(technologies.name, technologyName), inArray(teams.name, teamNames)))
+    return rows.length > 0
   }
 
   /**
-   * Find all approvals for a team
-   * 
-   * @param name - Team name
-   * @returns Team approvals result
-   */
-  async findApprovals(name: string): Promise<TeamApprovalsResult> {
-    const query = await loadQuery('teams/find-approvals.cypher')
-    const { records } = await this.executeQuery(query, { name })
-    
-    if (records.length === 0) {
-      throw new Error(`Team '${name}' not found`)
-    }
-    
-    const record = records[0]!
-    
-    return {
-      team: record.get('teamName'),
-      technologyApprovals: record.get('technologyApprovals').filter((a: TechnologyApproval) => a.technology)
-    }
-  }
-
-  /**
-   * Find constraints for a team (enforced and subject to)
-   * 
-   * @param teamName - Team name
-   * @returns Team constraints result
+   * `enforced` is always empty: the application has never recorded which team
+   * enforces a constraint, or a constraint's rule type and dates.
    */
   async findConstraints(teamName: string): Promise<TeamConstraintsResult> {
-    // Get enforced constraints
-    const enforcedQuery = await loadQuery('teams/find-enforced-policies.cypher')
-    const { records: enforcedRecords } = await this.executeQuery(enforcedQuery, { teamName })
-    
-    const enforcedConstraints = enforcedRecords.map(record => this.mapToConstraint(record))
-    
-    // Get subject-to constraints
-    const subjectQuery = await loadQuery('teams/find-subject-policies.cypher')
-    const { records: subjectRecords } = await this.executeQuery(subjectQuery, { teamName })
-    
-    const subjectToConstraints = subjectRecords.map(record => this.mapToConstraint(record, true))
-    
-    return {
-      team: teamName,
-      enforced: enforcedConstraints,
-      subjectTo: subjectToConstraints,
-      enforcedCount: enforcedConstraints.length,
-      subjectToCount: subjectToConstraints.length
-    }
-  }
-
-  /**
-   * Check approval status for a technology for a team
-   *
-   * @param team - Team name
-   * @param technology - Technology name
-   * @returns Approval status
-   */
-  async checkApproval(team: string, technology: string, environment?: string | null): Promise<ApprovalStatus | null> {
-    const query = await loadQuery('teams/check-approval.cypher')
-    const { records } = await this.executeQuery(query, { team, technology, environment: environment ?? null })
-
-    if (records.length === 0) {
-      return null
-    }
-
-    const record = records[0]!
-
-    return {
-      team: record.get('teamName'),
-      technology: record.get('technologyName'),
-      type: record.get('type'),
-      vendor: record.get('vendor'),
-      approval: record.get('approval')
-    }
-  }
-
-  /**
-   * Find technology usage for a team
-   * 
-   * @param teamName - Team name
-   * @returns Team usage result
-   */
-  async findUsage(teamName: string): Promise<TeamUsageResult> {
-    const query = await loadQuery('teams/find-usage.cypher')
-    const { records } = await this.executeQuery(query, { teamName })
-    
-    const usage: TechnologyUsage[] = records.map(record => ({
-      technology: record.get('technology'),
-      type: record.get('type'),
-      domain: record.get('domain'),
-      vendor: record.get('vendor'),
-      systemCount: record.get('systemCount')?.toNumber() || 0,
-      firstUsed: record.get('firstUsed')?.toString() || null,
-      lastVerified: record.get('lastVerified')?.toString() || null,
-      approvalStatus: record.get('approvalStatus') || null,
-      complianceStatus: record.get('complianceStatus')
+    const rows = await this.db.select({
+      name: versionConstraints.name,
+      description: versionConstraints.description,
+      severity: versionConstraints.severity,
+      scope: versionConstraints.scope,
+      status: versionConstraints.status,
+      governedTechnologies: sql<string[]>`array(
+        select t.name from version_constraint_technologies x join technologies t on t.id = x.technology_id
+        where x.constraint_id = ${versionConstraints.id} order by t.name
+      )`
+    }).from(versionConstraints)
+      .innerJoin(versionConstraintTeams, eq(versionConstraintTeams.constraintId, versionConstraints.id))
+      .innerJoin(teams, eq(teams.id, versionConstraintTeams.teamId))
+      .where(eq(teams.name, teamName))
+      .orderBy(versionConstraints.name)
+    const subjectTo = rows.map(row => ({
+      ...row, ruleType: null as unknown as string, effectiveDate: null, expiryDate: null, enforcedBy: null
     }))
-    
+    return { team: teamName, enforced: [], subjectTo, enforcedCount: 0, subjectToCount: subjectTo.length }
+  }
+
+  /** What the organization decided about a technology, or the exception that applies to this team. */
+  async checkApproval(team: string, technology: string, environment?: string | null): Promise<ApprovalStatus | null> {
+    type Row = {
+      team: string; technology: string; type: string | null; vendor: string | null
+      policy_id: string | null; policy_time: string; rationale: string | null; migration_target: string | null
+      exception_id: string | null; exception_time: string; reason: string
+    }
+    const [row] = await this.db.execute<Row>(sql`
+      select t.name as team, tech.name as technology, tech.type, tech.vendor,
+        p.id as policy_id, p.time as policy_time, p.rationale, p.migration_target,
+        e.id as exception_id, e.time as exception_time, e.reason
+      from teams t cross join technologies tech
+      left join technology_policies p on p.technology_id = tech.id and p.status = 'active'
+      left join lateral ${activeException({
+        policyId: sql`p.id`, scope: 'team', scopeName: sql`t.name`, environment: sql`${environment ?? null}::text`
+      })} e on true
+      where t.name = ${team} and tech.name = ${technology}
+    `)
+    if (!row) return null
+
+    const ids = { policyId: row.policy_id, exceptionId: row.exception_id }
+    const approval = row.exception_id
+      ? { level: 'exception', time: row.exception_time, migrationTarget: null, notes: row.reason, ...ids }
+      : row.policy_id
+        ? { level: 'policy', time: row.policy_time, migrationTarget: row.migration_target, notes: row.rationale, ...ids }
+        : { level: 'unclassified', time: 'unclassified', migrationTarget: null, notes: 'No active organization policy for this technology', ...ids }
+    return {
+      team: row.team,
+      technology: row.technology,
+      type: row.type,
+      vendor: row.vendor,
+      // The declared levels predate ADR-0008.
+      approval: approval as unknown as ApprovalStatus['approval']
+    }
+  }
+
+  async findUsage(teamName: string): Promise<TeamUsageResult> {
+    type Row = Omit<TechnologyUsage, 'complianceStatus'> & { waived: boolean }
+    const rows = await this.db.execute<Row>(sql`
+      select tech.name as technology, tech.type, tech.domain, tech.vendor, usage.system_count as "systemCount",
+        usage.first_used as "firstUsed", usage.last_verified as "lastVerified",
+        coalesce(e.time, p.time) as "approvalStatus", w.id is not null as waived
+      from team_technology_usage usage
+      join teams t on t.id = usage.team_id
+      join technologies tech on tech.id = usage.technology_id
+      left join technology_policies p on p.technology_id = tech.id and p.status = 'active'
+      left join lateral ${activeException({
+        policyId: sql`p.id`, scope: 'team', scopeName: sql`t.name`, environment: sql`null`
+      })} e on true
+      left join lateral ${activeWaiver('compliance', complianceViolationKey(sql`t.name`, sql`tech.name`))} w on true
+      where t.name = ${teamName}
+      order by usage.system_count desc, tech.name
+    `)
+    const usage = rows.map(({ waived, ...row }) => ({
+      ...row,
+      firstUsed: toIso(row.firstUsed ? new Date(row.firstUsed) : null),
+      lastVerified: toIso(row.lastVerified ? new Date(row.lastVerified) : null),
+      complianceStatus: waived ? 'compliant' : complianceStatus(row.approvalStatus)
+    }))
+    const count = (status: string) => usage.filter(row => row.complianceStatus === status).length
     return {
       team: teamName,
       usage,
       summary: {
         totalTechnologies: usage.length,
-        compliant: usage.filter(u => u.complianceStatus === 'compliant').length,
-        unapproved: usage.filter(u => u.complianceStatus === 'unapproved').length,
-        violations: usage.filter(u => u.complianceStatus === 'violation').length,
-        migrationNeeded: usage.filter(u => u.complianceStatus === 'migration-needed').length
+        compliant: count('compliant'),
+        unapproved: count('unapproved'),
+        violations: count('violation'),
+        migrationNeeded: count('migration-needed')
       }
     }
   }
 
-  /**
-   * Get raw signals for the compliance scorecard that aren't already covered
-   * by findUsage(): SBOM freshness across owned systems, and disallowed-license
-   * usage across owned systems.
-   *
-   * Team-not-found must be checked by the caller before invoking this method.
-   *
-   * @param name - Team name
-   * @returns Raw scorecard signals
-   */
   async getScorecardRaw(name: string): Promise<TeamScorecardRaw> {
-    const query = await loadQuery('teams/scorecard.cypher')
-    const { records } = await this.executeQuery(query, { name })
-    const record = records[0]!
-    const systemScans = (record.get('systemScans') as Array<{ system: string; lastSbomScanAt: unknown }>) ?? []
+    const [scans, [licenses]] = await Promise.all([
+      this.db.select({ system: systems.name, scannedAt: max(repositories.lastSbomScanAt) }).from(systems)
+        .innerJoin(teams, eq(teams.id, systems.ownerTeamId))
+        .leftJoin(systemRepositories, eq(systemRepositories.systemId, systems.id))
+        .leftJoin(repositories, eq(repositories.id, systemRepositories.repositoryId))
+        .where(eq(teams.name, name)).groupBy(systems.name).orderBy(systems.name),
+      this.db.execute<{ total: number }>(sql`
+        select count(distinct c.id)::int as total
+        from teams t
+        join systems s on s.owner_team_id = t.id
+        join system_components u on u.system_id = s.id
+        join components c on c.id = u.component_id
+        join component_licenses cl on cl.component_id = c.id
+        join licenses l on l.id = cl.license_id and l.allowed is not true
+        where t.name = ${name} and not exists ${activeWaiver('license', licenseViolationKey(
+          sql`s.name`, sql`coalesce(c.purl, c.name || '@' || c.version)`, sql`l.id`
+        ))}
+      `)
+    ])
     return {
-      systemScans: systemScans.map(scan => ({
-        system: scan.system,
-        lastSbomScanAt: scan.lastSbomScanAt == null ? null : String(scan.lastSbomScanAt)
-      })),
-      licenseViolationCount: record.get('licenseViolationCount')?.toNumber() || 0
+      systemScans: scans.map(scan => ({ system: scan.system, lastSbomScanAt: toIso(scan.scannedAt) })),
+      licenseViolationCount: licenses!.total
     }
   }
 
-  /**
-   * Find all team names
-   *
-   * @returns Array of team names
-   */
-  async findAllNames(): Promise<string[]> {
-    const query = await loadQuery('teams/find-all-names.cypher')
-    const { records } = await this.executeQuery(query)
-    return records.map(record => record.get('name')).filter(Boolean)
-  }
-
-  /**
-   * Check if any of the given teams own a specific system
-   *
-   * @param teamNames - List of team names to check
-   * @param systemName - System name
-   * @returns True if at least one team owns the system
-   */
-  async ownsSystem(teamNames: string[], systemName: string): Promise<boolean> {
-    const query = await loadQuery('teams/owns-system.cypher')
-    const { records } = await this.executeQuery(query, { teamNames, resourceName: systemName })
-    return records[0]?.get('hasAccess') || false
-  }
-
-  /**
-   * Check if any of the given teams steward a specific technology
-   *
-   * @param teamNames - List of team names to check
-   * @param technologyName - Technology name
-   * @returns True if at least one team stewards the technology
-   */
-  async stewardsTechnology(teamNames: string[], technologyName: string): Promise<boolean> {
-    const query = await loadQuery('teams/stewards-technology.cypher')
-    const { records } = await this.executeQuery(query, { teamNames, resourceName: technologyName })
-    return records[0]?.get('hasAccess') || false
-  }
-
-  /**
-   * Map Neo4j record to Team domain object
-   */
-  private mapToTeam(record: Neo4jRecord): Team {
+  async findStewardshipGaps(): Promise<StewardshipGaps> {
+    const unassigned = async (table: PgTable, name: PgColumn, where: SQL) => ({
+      total: await this.db.$count(table, where),
+      sample: await this.db.select({ name }).from(table).where(where).orderBy(name).limit(5)
+    })
+    const [technology, system] = await Promise.all([
+      unassigned(technologies, technologies.name, isNull(technologies.stewardTeamId)),
+      unassigned(systems, systems.name, isNull(systems.ownerTeamId))
+    ])
     return {
-      name: record.get('name'),
-      email: record.get('email'),
-      responsibilityArea: record.get('responsibilityArea'),
-      technologyCount: record.get('technologyCount').toNumber(),
-      systemCount: record.get('systemCount').toNumber(),
-      memberCount: this.toNumber(record.get('memberCount'))
+      unstewardedTechnologies: technology.total,
+      sampleTechnologies: technology.sample.map(row => row.name as string),
+      unownedSystems: system.total,
+      sampleSystems: system.sample.map(row => row.name as string)
     }
   }
+}
 
-  /**
-   * Map Neo4j record to TeamConstraint domain object
-   */
-  private mapToConstraint(record: Neo4jRecord, includeEnforcer = false): TeamConstraint {
-    const constraint: TeamConstraint = {
-      name: record.get('name'),
-      description: record.get('description'),
-      ruleType: record.get('ruleType'),
-      severity: record.get('severity'),
-      effectiveDate: record.get('effectiveDate')?.toString(),
-      expiryDate: record.get('expiryDate')?.toString(),
-      scope: record.get('scope'),
-      status: record.get('status'),
-      governedTechnologies: record.get('governedTechnologies').filter((t: string) => t)
-    }
-    
-    if (includeEnforcer) {
-      constraint.enforcedBy = record.get('enforcedBy')
-    }
-    
-    return constraint
+function complianceStatus(time: string | null): string {
+  switch (time) {
+    case null: return 'unapproved'
+    case 'invest':
+    case 'tolerate': return 'compliant'
+    case 'migrate': return 'migration-needed'
+    case 'eliminate': return 'violation'
+    default: return 'unknown'
+  }
+}
+
+function auditFields(name: string, actor: { userId: string; realUserId?: string | null }) {
+  return {
+    entityType: 'Team',
+    entityId: name,
+    entityLabel: name,
+    source: 'API',
+    userId: actor.userId,
+    realUserId: actor.realUserId
   }
 }

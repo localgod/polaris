@@ -69,7 +69,7 @@ const NO_ROOT_MANIFEST_ECOSYSTEMS = new Set(['github'])
  * Service for SBOM processing and persistence
  * 
  * Handles extraction of components from CycloneDX and SPDX formats
- * and persists them to the Neo4j database.
+ * and persists them to the database.
  */
 export class SBOMService {
   private systemRepo: SystemRepository

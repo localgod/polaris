@@ -1,5 +1,7 @@
-import { BaseRepository } from './base.repository'
-import { loadQuery } from '../utils/query-loader'
+import { and, eq, gt, isNull, lt, sql } from 'drizzle-orm'
+import { violations, waivers } from '../database/schema'
+import type { NaturalKey, ViolationType } from './waiver.repository'
+import { chunk, BaseRepository } from './base.repository'
 
 export interface LicenseViolationKey {
   systemName: string
@@ -30,66 +32,61 @@ export interface ActiveWaiver {
   expiresAt: string
 }
 
-/**
- * Tracks the detection->resolution lifecycle of the three violation types
- * (license, compliance/TIME, version-constraint) via a scheduled
- * reconciliation sweep (see server/tasks/violations/reconcile.ts). This is a
- * parallel tracking layer, not the source of truth for "is this a violation
- * right now" — the live find-violations queries remain that source. Tracked
- * nodes exist so a Waiver has something stable to attach to, and so
- * firstDetectedAt/resolvedAt give exact (not sampled) history for future
- * trend/resolution-time reporting.
- */
+
+/** The key other queries use to find a violation's waiver, see governance-sql.ts. */
+export function violationKey(key: NaturalKey): string {
+  if ('teamName' in key) return `${key.teamName}|${key.technologyName}`
+  return `${key.systemName}|${key.componentPurl}|${'licenseId' in key ? key.licenseId : key.constraintName}`
+}
+
 export class ViolationRepository extends BaseRepository {
-  async reconcileLicenseViolations(violations: LicenseViolationKey[], runStartedAt: string): Promise<ReconcileResult> {
-    const query = await loadQuery('violations/reconcile-license-violations.cypher')
-    const { records } = await this.executeQuery(query, { violations, runStartedAt })
-    return {
-      touched: records[0]?.get('touched')?.toNumber() ?? 0,
-      resolved: records[0]?.get('resolvedCount')?.toNumber() ?? 0
-    }
+  async reconcileLicenseViolations(found: LicenseViolationKey[], runStartedAt: string): Promise<ReconcileResult> {
+    return await this.reconcile('license', found, runStartedAt)
   }
 
-  async reconcileComplianceViolations(violations: ComplianceViolationKey[], runStartedAt: string): Promise<ReconcileResult> {
-    const query = await loadQuery('violations/reconcile-compliance-violations.cypher')
-    const { records } = await this.executeQuery(query, { violations, runStartedAt })
-    return {
-      touched: records[0]?.get('touched')?.toNumber() ?? 0,
-      resolved: records[0]?.get('resolvedCount')?.toNumber() ?? 0
-    }
+  async reconcileComplianceViolations(found: ComplianceViolationKey[], runStartedAt: string): Promise<ReconcileResult> {
+    return await this.reconcile('compliance', found, runStartedAt)
   }
 
-  async reconcileVersionConstraintViolations(violations: VersionConstraintViolationKey[], runStartedAt: string): Promise<ReconcileResult> {
-    const query = await loadQuery('violations/reconcile-version-constraint-violations.cypher')
-    const { records } = await this.executeQuery(query, { violations, runStartedAt })
-    return {
-      touched: records[0]?.get('touched')?.toNumber() ?? 0,
-      resolved: records[0]?.get('resolvedCount')?.toNumber() ?? 0
-    }
+  async reconcileVersionConstraintViolations(found: VersionConstraintViolationKey[], runStartedAt: string): Promise<ReconcileResult> {
+    return await this.reconcile('version-constraint', found, runStartedAt)
   }
 
-  /**
-   * Version-constraint violations are only partly determined by Cypher (the
-   * semver range check happens in JS), so the waiver exclusion for this type
-   * can't be embedded directly in a single query the way license/compliance
-   * violations' can — the caller filters/annotates its own already-computed
-   * result set against this lookup instead.
-   */
   async findActiveWaivedVersionConstraintKeys(naturalKeys: string[]): Promise<Map<string, ActiveWaiver>> {
     if (naturalKeys.length === 0) return new Map()
+    const rows = await this.db.select({
+      naturalKey: violations.naturalKey, waiverId: waivers.id, reason: waivers.reason, expiresAt: waivers.expiresAt
+    }).from(waivers)
+      .innerJoin(violations, eq(violations.id, waivers.violationId))
+      .where(and(
+        eq(violations.type, 'version-constraint'),
+        sql`${violations.naturalKey} = any(${sql.param(naturalKeys)}::text[])`,
+        isNull(waivers.revokedAt),
+        gt(waivers.expiresAt, sql`now()`)
+      ))
+      .orderBy(waivers.expiresAt)
+    return new Map(rows.map(row => [row.naturalKey, { ...row, expiresAt: row.expiresAt.toISOString() }]))
+  }
 
-    const query = await loadQuery('violations/find-active-waived-version-constraint-keys.cypher')
-    const { records } = await this.executeQuery(query, { naturalKeys })
+  /** Open what was found, reopen what came back, and resolve everything else. */
+  private async reconcile(type: ViolationType, found: NaturalKey[], runStartedAt: string): Promise<ReconcileResult> {
+    const seenAt = new Date(runStartedAt)
+    const byKey = new Map(found.map(key => [violationKey(key), key]))
+    const rows = [...byKey].sort(([a], [b]) => (a < b ? -1 : 1)).map(([naturalKey, key]) => ({
+      ...key, type, naturalKey, firstDetectedAt: seenAt, lastSeenAt: seenAt
+    }))
 
-    const result = new Map<string, ActiveWaiver>()
-    for (const record of records) {
-      result.set(record.get('naturalKey'), {
-        naturalKey: record.get('naturalKey'),
-        waiverId: record.get('waiverId'),
-        reason: record.get('reason'),
-        expiresAt: record.get('expiresAt')?.toString() || ''
-      })
-    }
-    return result
+    return await this.db.transaction(async (tx) => {
+      for (const batch of chunk(rows)) {
+        await tx.insert(violations).values(batch).onConflictDoUpdate({
+          target: [violations.type, violations.naturalKey],
+          set: { lastSeenAt: seenAt, status: 'open', resolvedAt: null }
+        })
+      }
+      const resolved = await tx.update(violations).set({ status: 'resolved', resolvedAt: seenAt })
+        .where(and(eq(violations.type, type), eq(violations.status, 'open'), lt(violations.lastSeenAt, seenAt)))
+        .returning({ id: violations.id })
+      return { touched: rows.length, resolved: resolved.length }
+    })
   }
 }

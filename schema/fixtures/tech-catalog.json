@@ -66,23 +66,7 @@
         "domain": "framework",
         "vendor": "Meta"
       },
-      "ownerTeam": "Frontend Platform",
-      "stewardTeams": [
-        "Frontend Platform"
-      ],
-      "policies": [
-        "Technology Approval Required",
-        "EOL Warning"
-      ],
-      "approvals": [
-        {
-          "team": "Frontend Platform",
-          "time": "invest",
-          "approvedAt": "2024-01-15",
-          "notes": "Primary frontend framework - strategic investment",
-          "approvedBy": "Tech Lead"
-        }
-      ]
+      "ownerTeam": "Frontend Platform"
     },
     {
       "componentName": "vue",
@@ -93,31 +77,7 @@
         "domain": "framework",
         "vendor": "Vue.js Team"
       },
-      "ownerTeam": "Frontend Platform",
-      "stewardTeams": [
-        "Frontend Platform",
-        "Platform Team"
-      ],
-      "policies": [
-        "Technology Approval Required",
-        "EOL Warning"
-      ],
-      "approvals": [
-        {
-          "team": "Frontend Platform",
-          "time": "invest",
-          "approvedAt": "2024-01-15",
-          "notes": "Alternative frontend framework for specific use cases",
-          "approvedBy": "Tech Lead"
-        },
-        {
-          "team": "Platform Team",
-          "time": "invest",
-          "approvedAt": "2024-01-15",
-          "notes": "Frontend framework for Polaris",
-          "approvedBy": "Platform Lead"
-        }
-      ]
+      "ownerTeam": "Frontend Platform"
     },
     {
       "componentName": "express",
@@ -128,20 +88,7 @@
         "domain": "framework",
         "vendor": "OpenJS Foundation"
       },
-      "ownerTeam": "Backend Platform",
-      "stewardTeams": [
-        "Backend Platform"
-      ],
-      "policies": [],
-      "approvals": [
-        {
-          "team": "Backend Platform",
-          "time": "invest",
-          "approvedAt": "2024-01-15",
-          "notes": "Primary web framework",
-          "approvedBy": "Tech Lead"
-        }
-      ]
+      "ownerTeam": "Backend Platform"
     },
     {
       "componentName": "typescript",
@@ -152,28 +99,7 @@
         "domain": "developer-tooling",
         "vendor": "Microsoft"
       },
-      "ownerTeam": "Frontend Platform",
-      "stewardTeams": [
-        "Frontend Platform",
-        "Platform Team"
-      ],
-      "policies": [],
-      "approvals": [
-        {
-          "team": "Frontend Platform",
-          "time": "invest",
-          "approvedAt": "2024-01-15",
-          "notes": "Required for all new projects",
-          "approvedBy": "Tech Lead"
-        },
-        {
-          "team": "Platform Team",
-          "time": "invest",
-          "approvedAt": "2024-01-15",
-          "notes": "Primary language for all Platform Team projects",
-          "approvedBy": "Platform Lead"
-        }
-      ]
+      "ownerTeam": "Frontend Platform"
     },
     {
       "componentName": "jquery",
@@ -184,26 +110,7 @@
         "domain": "framework",
         "vendor": "jQuery Foundation"
       },
-      "ownerTeam": "Frontend Platform",
-      "stewardTeams": [
-        "Frontend Platform"
-      ],
-      "policies": [
-        "Migration Target Required",
-        "High Risk Technology Approval"
-      ],
-      "approvals": [
-        {
-          "team": "Frontend Platform",
-          "time": "eliminate",
-          "approvedAt": "2020-01-01",
-          "deprecatedAt": "2023-01-01",
-          "eolDate": "2025-12-31",
-          "migrationTarget": "React",
-          "notes": "Phase out - do not use in any projects",
-          "approvedBy": "Tech Lead"
-        }
-      ]
+      "ownerTeam": "Frontend Platform"
     },
     {
       "componentName": "lodash",
@@ -214,24 +121,7 @@
         "domain": "developer-tooling",
         "vendor": "Lodash"
       },
-      "ownerTeam": "Frontend Platform",
-      "stewardTeams": [
-        "Frontend Platform"
-      ],
-      "policies": [
-        "Migration Target Required"
-      ],
-      "approvals": [
-        {
-          "team": "Frontend Platform",
-          "time": "migrate",
-          "approvedAt": "2022-01-01",
-          "deprecatedAt": "2024-06-01",
-          "migrationTarget": "Native ES6+",
-          "notes": "Migrate to native JavaScript methods",
-          "approvedBy": "Tech Lead"
-        }
-      ]
+      "ownerTeam": "Frontend Platform"
     }
   ]
 }

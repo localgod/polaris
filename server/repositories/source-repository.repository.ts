@@ -1,91 +1,48 @@
-import { BaseRepository } from './base.repository'
-import type { Record as Neo4jRecord } from 'neo4j-driver'
+import { eq, sql } from 'drizzle-orm'
+import { repositories, systemRepositories, systems } from '../database/schema'
 import type { Repository } from '~~/types/api'
+import { BaseRepository, toIso } from './base.repository'
 
-/**
- * Repository for source code repository-related data access
- */
+const systemCount = sql<number>`(select count(*)::int from system_repositories x where x.repository_id = "repositories"."id")`
+
 export class SourceRepositoryRepository extends BaseRepository {
-  /**
-   * Find all repositories with their system counts
-   * 
-   * @returns Array of repositories
-   */
   async findAll(): Promise<Repository[]> {
-    const query = await loadQuery('source-repositories/find-all.cypher')
-    const { records } = await this.executeQuery(query)
-    
-    return records.map(record => this.mapToRepository(record))
+    const rows = await this.db.select({ row: repositories, systemCount }).from(repositories)
+      .orderBy(repositories.name, repositories.url)
+    return rows.map(({ row, systemCount }) => toRepository(row, systemCount))
   }
 
-  /**
-   * Find a repository by URL
-   * 
-   * @param url - Repository URL
-   * @returns Repository or null if not found
-   */
   async findByUrl(url: string): Promise<Repository | null> {
-    const query = await loadQuery('source-repositories/find-by-url.cypher')
-    const { records } = await this.executeQuery(query, { url })
-    
-    if (records.length === 0) {
-      return null
-    }
-    
-    return this.mapToRepository(records[0]!)
+    const [found] = await this.db.select({ row: repositories, systemCount }).from(repositories)
+      .where(eq(repositories.url, url))
+    return found ? toRepository(found.row, found.systemCount) : null
   }
 
-  /**
-   * Update the last SBOM scan timestamp for a repository
-   * 
-   * @param url - Repository URL
-   * @returns void
-   */
   async updateLastScan(url: string): Promise<void> {
-    const query = await loadQuery('source-repositories/update-last-scan.cypher')
-    await this.executeQuery(query, { url })
+    await this.db.update(repositories).set({ lastSbomScanAt: sql`now()`, updatedAt: sql`now()` })
+      .where(eq(repositories.url, url))
   }
 
-  /**
-   * Create a repository and link it to a system
-   * 
-   * @param data - Repository creation data
-   * @returns Created repository
-   */
-  async createWithSystem(data: {
-    url: string
-    name: string
-    systemName: string
-  }): Promise<Repository> {
-    const query = await loadQuery('source-repositories/create-with-system.cypher')
-    const { records } = await this.executeQuery(query, data)
-    
-    if (records.length === 0) {
-      throw new Error('Failed to create repository')
-    }
-    
-    const record = records[0]!
-    return {
-      url: record.get('url'),
-      name: record.get('name'),
-      createdAt: record.get('createdAt')?.toString() || null,
-      updatedAt: record.get('updatedAt')?.toString() || null,
-      lastSbomScanAt: record.get('lastSbomScanAt')?.toString() || null,
-      systemCount: 1
-    }
-  }
+  async createWithSystem(data: { url: string; name: string; systemName: string }): Promise<Repository> {
+    return await this.db.transaction(async (tx) => {
+      const [system] = await tx.select({ id: systems.id }).from(systems)
+        .where(eq(systems.name, data.systemName)).for('key share')
+      if (!system) throw new Error('Failed to create repository')
 
-  /**
-   * Map Neo4j record to Repository domain object
-   */
-  private mapToRepository(record: Neo4jRecord): Repository {
-    return {
-      url: record.get('url'),
-      name: record.get('name'),
-      createdAt: record.get('createdAt')?.toString() || null,
-      updatedAt: record.get('updatedAt')?.toString() || null,
-      lastSbomScanAt: record.get('lastSbomScanAt')?.toString() || null,
-      systemCount: record.get('systemCount').toNumber()
-    }
+      const [row] = await tx.insert(repositories).values({ url: data.url, name: data.name }).returning()
+      await tx.insert(systemRepositories).values({ systemId: system.id, repositoryId: row!.id })
+      return toRepository(row!, 1)
+    })
+  }
+}
+
+function toRepository(row: typeof repositories.$inferSelect, systemCount: number): Repository {
+  return {
+    url: row.url,
+    name: row.name,
+    createdAt: toIso(row.createdAt),
+    updatedAt: toIso(row.updatedAt),
+    lastSbomScanAt: toIso(row.lastSbomScanAt),
+    systemCount
   }
 }

@@ -23,7 +23,7 @@ beforeAll(() => {
 const mockTech = {
   name: 'React', type: 'library', domain: 'framework', vendor: null,
   lastReviewed: null, stewardTeamName: null, componentCount: 0,
-  constraintCount: 0, versions: [], approvals: []
+  constraintCount: 0, versions: []
 }
 
 const mockSuperuser = { id: 'admin-1', email: 'admin@example.com', role: 'superuser' as const, teams: [] }

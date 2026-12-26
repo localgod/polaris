@@ -1,5 +1,8 @@
 # Database Schema
 
+> This describes the former Neo4j database. The current schema is in `server/database/schema/`
+> ([ADR-0009](../../docs/architecture/decisions/0009-migrate-to-postgresql.md)).
+
 There is no hand-maintained declarative schema file in this repository — a
 prior attempt at one (`schema.cypher`/`constraints.cypher`/`indexes.cypher`)
 was removed because it silently went stale (it covered 4 of the 20+ node

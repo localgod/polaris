@@ -2,7 +2,7 @@
 
 ## Status
 
-**Accepted**. Supersedes [ADR-0001](0001-use-neo4j-for-graph-database.md) at cutover. Until then Neo4j remains the only live database.
+**Accepted**. Supersedes [ADR-0001](0001-use-neo4j-for-graph-database.md).
 
 Date: 2026-12-26
 
@@ -33,7 +33,20 @@ Move all persistence to PostgreSQL 17, using Drizzle ORM, drizzle-kit and postgr
 
 - Work lands on `main` in small PRs. Postgres code stays unused by the running application until one cutover PR switches every repository.
 - Repositories keep their public method signatures, so services and API handlers are not rewritten. The exception is the removal of `APPROVES` reads, described below.
-- At cutover, writes are frozen, a one-off script (`npm run db:copy`) copies the data, and the Neo4j volume is kept for one release as the rollback path.
+- At cutover, writes are frozen, a one-off script (`npm run db:copy`) copies the data, and the Neo4j volume is kept for one release as the rollback path. Data written after the cutover is lost if we roll back.
+- The former repositories and their specs move to `neo4j/` folders at cutover. A later PR removes them, the Cypher files and the Neo4j services.
+
+### Cutover steps
+
+Merging to `main` publishes the images and then triggers a deploy in `localgod/infra`. The merge that switches the application is therefore part of the cutover, and must not happen before step 4.
+
+1. Before the day, run `npm run db:copy -- --dry-run` from a checkout, against production data and an empty, migrated database. Resolve what it reports.
+2. In `localgod/infra`, add a Postgres service with the `C.UTF-8` locale, set `DATABASE_URL` for the application and the migrator, and make the deploy run `npm run db:migrate` instead of `npm run migrate:up`.
+3. Turn off the automatic deploy, and stop the application so that nothing writes to Neo4j.
+4. Merge, and wait for the Publish workflow to push the new images.
+5. In the new migrator image, run `npm run db:migrate`, then `npm run db:copy` with the chosen options.
+6. Start the new application image. Check `/api/health`, and compare the dashboard with the numbers from before. Turn the automatic deploy on again.
+7. To roll back, start the previous application image. Neo4j is unchanged.
 
 ### Data model rules
 

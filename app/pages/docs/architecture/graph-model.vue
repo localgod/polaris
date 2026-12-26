@@ -1,8 +1,8 @@
 <template>
   <div class="space-y-6">
     <UPageHeader
-      title="Graph Model"
-      description="Neo4j data model and relationships"
+      title="Data Model"
+      description="What Polaris stores, and how it is related"
     />
 
     <!-- Overview -->
@@ -14,19 +14,19 @@
         </div>
       </template>
       <p class="text-muted">
-        Polaris uses Neo4j, a graph database, to model the relationships between technologies, systems, teams, and version constraints. This enables powerful queries about technology usage and compliance.
+        Polaris stores technologies, systems, teams, and version constraints in PostgreSQL, together with the relationships between them. The database itself enforces rules such as a technology always having a component.
       </p>
       <p class="text-muted mt-2">
-        This page covers the core governance model. A few supporting node types (import jobs, health-refresh jobs, health snapshots, advisories, hashes, external references, API tokens) are omitted here for diagram clarity — see <code>.claude/mcp/graph-schema.md</code> for the complete schema.
+        This page covers the core governance model. A few supporting tables (import jobs, health-refresh jobs, health snapshots, advisories, hashes, external references, API tokens) are omitted here for diagram clarity — see <code>server/database/schema/</code> for the complete schema.
       </p>
     </UCard>
 
-    <!-- Graph Visualization -->
+    <!-- Diagram -->
     <UCard>
       <template #header>
         <div class="flex items-center gap-2">
           <UIcon name="i-lucide-network" class="w-5 h-5 text-primary" />
-          <h2 class="text-lg font-semibold">Graph Visualization</h2>
+          <h2 class="text-lg font-semibold">Overview Diagram</h2>
         </div>
       </template>
       <div ref="mermaidEl" class="flex justify-center items-center min-h-50 p-6 overflow-x-auto" />
@@ -37,7 +37,7 @@
       <template #header>
         <div class="flex items-center gap-2">
           <UIcon name="i-lucide-circle-dot" class="w-5 h-5 text-primary" />
-          <h2 class="text-lg font-semibold">Core Nodes</h2>
+          <h2 class="text-lg font-semibold">Core Entities</h2>
         </div>
       </template>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -119,8 +119,6 @@ const keyRelationships = [
   { label: 'STEWARDED_BY', description: 'Team stewards Technology', detail: 'Technical governance responsibility' },
   { label: 'OWNS', description: 'Team owns System', detail: 'Operational ownership' },
   { label: 'USES', description: 'Team uses Technology', detail: 'Actual technology usage by a team' },
-  { label: 'APPROVES', description: 'Team approves Technology', detail: 'TIME framework approval' },
-  { label: 'MAINTAINS', description: 'Team maintains Repository', detail: 'Repository maintenance responsibility' },
   { label: 'IS_VERSION_OF', description: 'Component is version of Technology', detail: 'Component to technology mapping' },
   { label: 'HAS_LICENSE', description: 'Component has License', detail: 'License(s) declared for a component' },
   { label: 'USES', description: 'System uses Component', detail: 'System dependency on a component. Carries scope (runtime, required, dev, optional, excluded, or null) and isDirect (true for root-level deps, false for transitive). Scope and isDirect are computed by BFS propagation at ingest time.' },
@@ -142,7 +140,7 @@ const queryExamples = [
   { title: 'Find all systems that use a component at runtime vs. dev-only' },
 ]
 
-useHead({ title: 'Graph Model - Polaris' })
+useHead({ title: 'Data Model - Polaris' })
 
 const mermaidEl = ref<HTMLElement | null>(null)
 
@@ -160,8 +158,6 @@ const diagram = `graph TB
     Team -->|STEWARDED_BY| Technology
     Team -->|OWNS| System
     Team -->|USES| Technology
-    Team -->|APPROVES| Technology
-    Team -->|MAINTAINS| Repository
     Team -->|SUBJECT_TO| VersionConstraint
 
     User -->|MEMBER_OF| Team
