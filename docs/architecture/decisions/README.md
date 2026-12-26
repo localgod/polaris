@@ -55,13 +55,15 @@ Examples:
 
 <!-- Keep this list updated as ADRs are added -->
 
-- [ADR-0001: Use Neo4j for Graph Database](0001-use-neo4j-for-graph-database.md) - Accepted
+- [ADR-0001: Use Neo4j for Graph Database](0001-use-neo4j-for-graph-database.md) - Accepted, superseded by ADR-0009 at cutover
 - [ADR-0002: Implement Service Layer Pattern](0002-implement-service-layer-pattern.md) - Accepted
 - [ADR-0003: Exclude CVE and Vulnerability Management](0003-exclude-cve-vulnerability-management.md) - Accepted
 - [ADR-0004: Technology Requires a Component](0004-technology-requires-component.md) - Accepted
 - [ADR-0005: Default-Deny for Unreviewed Governance State](0005-default-deny-for-unreviewed-state.md) - Accepted
 - [ADR-0006: Governance Applies to Direct Dependencies Only](0006-governance-applies-to-direct-dependencies-only.md) - Accepted
 - [ADR-0007: Remove the Platform Concept](0007-remove-platform-concept.md) - Accepted
+- [ADR-0008: Centralize TIME Governance at Organization Level](0008-centralize-time-governance.md) - Accepted
+- [ADR-0009: Migrate Persistence from Neo4j to PostgreSQL](0009-migrate-to-postgresql.md) - Accepted
 
 ## References
 

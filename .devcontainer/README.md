@@ -33,6 +33,19 @@ This ensures Neo4j is always running when you start working.
   - Username: `neo4j`
   - Password: `devpassword`
 
+### PostgreSQL Database
+
+Not used by the application yet. It is here for the migration described in
+[ADR-0009](../docs/architecture/decisions/0009-migrate-to-postgresql.md).
+
+- **Version**: 17
+- **Port**: 5432, published on localhost only
+- **Default Credentials**: `polaris` / `devpassword`
+- **Databases**: `polaris`, and `polaris_test`, which the tests create on first use
+- **Data**: the `postgres-data` Docker volume
+
+If your dev container predates this service, rebuild it to start Postgres.
+
 ## Accessing Neo4j
 
 ### Neo4j Browser
@@ -51,7 +64,7 @@ NEO4J_PASSWORD=devpassword
 
 ## Compose file
 
-`docker-compose.yml` defines both services and is used by `devcontainer.json`. The
+`docker-compose.yml` defines all services and is used by `devcontainer.json`. The
 `app` service uses `network_mode: host`; Neo4j publishes ports `7474`/`7687`. The
 Neo4j container is named `polaris-neo4j`, so Docker refuses to start a second copy
 against the same `../.data/neo4j` directory.

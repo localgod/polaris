@@ -2,7 +2,7 @@
 
 ## Status
 
-**Accepted**
+**Accepted**. Will be superseded by [ADR-0009](0009-migrate-to-postgresql.md) when the move to PostgreSQL is cut over.
 
 Date: 2025-10-15 (retroactive)
 
