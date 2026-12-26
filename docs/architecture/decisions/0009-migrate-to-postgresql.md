@@ -45,7 +45,7 @@ Move all persistence to PostgreSQL 17, using Drizzle ORM, drizzle-kit and postgr
 
 ### Query translation rules
 
-1. **The dependency tree must still report cycles.** The recursive query returns the repeated component with a flag and then stops expanding that path. Filtering the repeated component out would break `isCircular` and `hasCircularDependencies`.
+1. **The dependency tree must still report cycles.** The walk returns the repeated component and then stops expanding that path. Filtering the repeated component out would break `isCircular` and `hasCircularDependencies`. The walk runs one query per level instead of one recursive query, because the number of paths can grow exponentially with depth.
 2. **Dependency references are resolved within one import.** SPDX ids are unique only within a document, so matching `bomRef` across all components can create false `DEPENDS_ON` edges.
 3. **SBOM import is one transaction**, including team usage and the last-scan time. It removes duplicate keys before upserting, because `ON CONFLICT DO UPDATE` rejects them within a statement. It also upserts in a fixed order, because concurrent imports share components and could deadlock.
 4. **Best-effort audit writes inside a transaction use a savepoint.** Otherwise a failed audit write would abort the operation it records.
