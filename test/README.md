@@ -161,6 +161,23 @@ const result = await componentRepo.findAll()
 expect(result.find(c => c.name === `${TEST_PREFIX}react`)).toBeDefined()
 ```
 
+#### Postgres repository tests (`test/server/repositories/postgres/`)
+
+These use a separate database, so they need no name prefixes. `test/fixtures/pg-test-helper.ts`
+creates and migrates it on first use:
+
+```typescript
+beforeAll(async () => { ctx = await getPgTestContext() })
+afterAll(async () => { await ctx?.close() })
+beforeEach(async (test) => {
+  if (!ctx.available) return test.skip()
+  await truncateAll(ctx.db)
+})
+```
+
+Set `DATABASE_TEST_URL` to use another server. The database name must end in `_test`, because
+every table is emptied. Without a server the specs are skipped locally and fail in CI.
+
 ### Layer 4: Backend Integration Tests (`test/integration/`)
 
 **Purpose:** Test complex backend workflows that span multiple layers (without UI)

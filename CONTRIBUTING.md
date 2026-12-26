@@ -362,6 +362,17 @@ Migration/test scripts are declared in `package.json`. Run `npm run` to list ava
 - `dev/` - Development-only (test data, etc.)
 - `prod/` - Production-only (if needed)
 
+### PostgreSQL Migrations
+
+Polaris is moving to PostgreSQL ([ADR-0009](docs/architecture/decisions/0009-migrate-to-postgresql.md)).
+The application does not use it yet.
+
+1. Change the tables in `server/database/schema/`.
+2. Run `npm run db:generate -- --name describe_the_change` and review the generated SQL.
+3. Run `npm run db:migrate` to apply it to `DATABASE_URL`.
+
+Commit the schema change and its migration together. CI fails if they don't match.
+
 ### Database Seeding
 
 Load realistic test data for development:

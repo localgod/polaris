@@ -71,7 +71,9 @@
     "seed:clear": "tsx schema/scripts/seed.ts --clear",
     "seed:github": "tsx schema/scripts/seed-github.ts",
     "schema:dump": "tsx schema/scripts/dump-schema.ts",
-    "docs:api": "tsx server/scripts/generate-openapi.ts"
+    "docs:api": "tsx server/scripts/generate-openapi.ts",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate"
   },
   "dependencies": {
     "@cyclonedx/cdxgen": "^12.9.3",
@@ -80,12 +82,14 @@
     "@sidebase/nuxt-auth": "1.4.0",
     "ajv": "^8.20.0",
     "d3": "^7.9.2",
+    "drizzle-orm": "^0.45.4",
     "h3": "^1.15.11",
     "mermaid": "^13.0.0",
     "next-auth": "4.22.5",
     "nuxt": "4.7.1",
     "nuxt-neo4j": "^0.0.4",
     "pino": "^10.4.0",
+    "postgres": "^4.3.0",
     "semver": "^7.8.6",
     "spdx-expression-parse": "^5.0.0",
     "spdx-license-list": "^6.12.0",
@@ -113,6 +117,7 @@
     "@vue/test-utils": "^2.6.0",
     "chrome-launcher": "^1.2.3",
     "dotenv": "^18.0.10",
+    "drizzle-kit": "^0.31.11",
     "eslint": "^10.17.0",
     "happy-dom": "^21.0.4",
     "lefthook": "^2.3.3",

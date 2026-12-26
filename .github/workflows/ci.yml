@@ -45,6 +45,14 @@ jobs:
       - name: eslint
         run: npm run lint
 
+      - name: Check that Postgres migrations match the schema
+        run: |
+          npm run db:generate
+          if [ -n "$(git status --porcelain server/database/migrations)" ]; then
+            echo "Schema changed without a migration. Run 'npm run db:generate' and commit the result."
+            exit 1
+          fi
+
   typecheck:
     runs-on: ubuntu-latest
     steps:
@@ -128,6 +136,8 @@ jobs:
               - 'server/database/**'
               - 'server/repositories/**'
               - 'server/schemas/**'
+              - 'server/utils/db.ts'
+              - 'drizzle.config.ts'
               - 'types/**'
               - 'test/server/repositories/**'
             server-utils:
@@ -221,6 +231,20 @@ jobs:
           --health-timeout 5s
           --health-retries 5
           --health-start-period 30s
+      postgres:
+        # Only repository specs use Postgres until the cutover in ADR-0009.
+        image: ${{ matrix.test-layer == 'server-repositories' && 'postgres:17' || '' }}
+        env:
+          POSTGRES_USER: polaris
+          POSTGRES_PASSWORD: testpassword
+          POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C --locale-provider=builtin --builtin-locale=C.UTF-8
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U polaris"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
 
     steps:
       - name: Checkout
@@ -275,6 +299,7 @@ jobs:
           NEO4J_USERNAME: neo4j
           NEO4J_PASSWORD: testpassword
           NUXT_TEST_BASE_URL: http://localhost:3000
+          DATABASE_TEST_URL: postgres://polaris:testpassword@localhost:5432/polaris_test
 
       - name: Upload coverage artifacts
         if: always()

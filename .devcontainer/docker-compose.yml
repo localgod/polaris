@@ -63,3 +63,32 @@ services:
       timeout: 10s
       retries: 20
       start_period: 120s
+
+  # Not used by the application yet — see docs/architecture/decisions/0009-migrate-to-postgresql.md
+  postgres:
+    image: postgres:17
+    container_name: polaris-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: polaris
+      POSTGRES_PASSWORD: devpassword
+      POSTGRES_DB: polaris
+      # Sort text by code point, as Neo4j does. Only applied when the volume is first created.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C --locale-provider=builtin --builtin-locale=C.UTF-8"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "polaris", "-d", "polaris"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  postgres-data:
