@@ -93,9 +93,10 @@
               </template>
               <template #references>
                 <div class="mt-1 space-y-2">
+                  <!-- URLs come from uploaded SBOMs, so only http(s) ones are safe to link. -->
                   <UButton
-                    v-if="component.homepage"
-                    :to="component.homepage"
+                    v-if="isHttpUrl(component.homepage)"
+                    :to="component.homepage!"
                     target="_blank"
                     rel="noopener noreferrer"
                     label="Homepage"
@@ -103,12 +104,12 @@
                     variant="outline"
                     size="sm"
                   />
+                  <code v-else-if="component.homepage" class="block break-all text-sm">Homepage: {{ component.homepage }}</code>
                   <div v-if="component.externalReferences.length > 0" class="flex flex-wrap gap-2">
                     <template
                       v-for="reference in component.externalReferences"
                       :key="`${reference.type}:${reference.url}`"
                     >
-                      <!-- URLs come from uploaded SBOMs, so only http(s) ones are safe to link. -->
                       <UButton
                         v-if="isHttpUrl(reference.url)"
                         :to="reference.url"
