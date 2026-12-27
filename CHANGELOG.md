@@ -19,6 +19,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.6.237] - 2026-12-27
+
+## What's Changed
+
+* fix(auth): accept GitHub's issuer in the sign-in callback @localgod (#1136)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.236...v0.6.237
+
+## [0.6.236] - 2026-12-26
+
+## What's Changed
+
+* fix(ci): use the Release Drafter v8 variable names @localgod (#1134)
+* feat(db)!: switch the application to PostgreSQL @localgod (#1133)
+* fix(users): apply the requested sort on the Users page @localgod (#1127)
+* feat(db): add the Neo4j to Postgres data copy @localgod (#1132)
+* feat(db): add Postgres technology and system repositories @localgod (#1131)
+* feat(db): add Postgres health, job and dashboard repositories @localgod (#1130)
+* feat(db): add Postgres governance repositories @localgod (#1129)
+* feat(db): add Postgres component, SBOM and source repositories @localgod (#1128)
+* feat(db): add Postgres token, user and team repositories @localgod (#1126)
+* feat(db): add PostgreSQL foundation alongside Neo4j @localgod (#1125)
+* fix(components): return external references imported from SBOMs @localgod (#1124)
+* fix(devcontainer): resync lockfile and allow Claude Code auto-update @localgod (#1122)
+
+## 🔧 Maintenance
+
+* chore: release v0.6.235 @[github-actions[bot]](https://github.com/apps/github-actions) (#1119)
+* chore(deps): bump hono from 4.13.18 to 4.13.28 in /.claude/mcp @[dependabot[bot]](https://github.com/apps/dependabot) (#1120)
+* chore(deps)(deps-dev): bump postcss-selector-parser from 7.1.6 to 7.2.1 @[dependabot[bot]](https://github.com/apps/dependabot) (#1121)
+* chore(actions): bump release-drafter/release-drafter from 7.11.0 to 8.0.0 @[dependabot[bot]](https://github.com/apps/dependabot) (#1112)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.235...v0.6.236
+
 ## [0.6.235] - 2026-12-21
 
 ## What's Changed
