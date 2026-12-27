@@ -114,7 +114,7 @@ Visit `http://localhost:3000` - the home page displays a real-time database stat
 
 ## Database Management
 
-The project uses PostgreSQL 17 with Drizzle ORM. Data from an older version, which used Neo4j, can be copied with `npm run db:copy` ([ADR-0009](docs/architecture/decisions/0009-migrate-to-postgresql.md)).
+The project uses PostgreSQL 17 with Drizzle ORM.
 
 ### Common Commands
 
@@ -333,8 +333,6 @@ Polaris tracks all data changes with complete context for compliance, security, 
 
 **Documentation:**
 - [Audit Trail Guide](/content/features/audit-trail.md)
-- [Schema Documentation](/schema/schema/README_AUDIT_TRAIL.md)
-- [Example Queries](/schema/fixtures/audit-trail-examples.cypher)
 
 **API Endpoints:**
 - `GET /api/audit/entity/{type}/{id}` - Get audit trail for specific entity

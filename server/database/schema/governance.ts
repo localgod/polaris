@@ -124,7 +124,7 @@ export const waivers = pgTable('waivers', {
 
 /**
  * The team approvals that policies replaced (ADR-0008), kept for reference.
- * Filled once by schema/scripts/neo4j-to-postgres.ts. The application doesn't use it.
+ * Only the data copy from Neo4j filled it (ADR-0009). The application doesn't use it.
  */
 export const approvalsHistory = pgTable('approvals_history', {
   id: uuid('id').primaryKey().defaultRandom(),

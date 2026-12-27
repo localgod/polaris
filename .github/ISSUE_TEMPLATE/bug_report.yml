@@ -64,7 +64,7 @@ body:
       value: |
         - OS: 
         - Node version: 
-        - Neo4j version: 
+        - PostgreSQL version: 
         - Browser (if applicable): 
       render: markdown
     validations:

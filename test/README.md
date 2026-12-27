@@ -10,11 +10,11 @@ This directory contains tests for the Polaris application. Vitest is the canonic
 - Testing **business logic** in isolation? → `test/server/services/` (unit test)
 - Testing **database queries**? → `test/server/repositories/` (unit test)
 - Testing **API endpoints**? → `test/server/api/` (unit test)
-- Testing **backend workflow** across layers? → `test/integration/` (backend integration)
+- Testing **HTTP behaviour** on a running server? → `test/integration/` (integration)
 - Testing **user journey** with UI? → `test/app/e2e/` (E2E test)
 
 **Key distinction:**
-- **Backend Integration** (`test/integration/`) = Test backend workflows without UI
+- **Integration** (`test/integration/`) = Send HTTP requests to a running server, without UI
 - **E2E** (`test/app/e2e/`) = Test user journeys with browser and UI
 
 ## Test Structure
@@ -33,17 +33,14 @@ test/
 │   ├── components/       # Component tests (placeholder)
 │   ├── composables/      # Composable tests (placeholder)
 │   └── pages/            # Page tests (placeholder)
-├── integration/           # Backend integration tests (no UI)
-│   └── features/         # Gherkin feature files for backend workflows
-├── schema/                # Database schema tests
-│   └── migrations/
+├── integration/           # HTTP tests against a running server (no UI)
 ├── fixtures/              # Shared test helpers
-└── setup/                 # Global test setup/teardown
+└── setup/                 # Globals that Nuxt provides in production
 
 ```
 
 **Key distinction:**
-- `test/integration/` = Backend workflows (Service → Repository → Database)
+- `test/integration/` = HTTP requests to a running server (no UI)
 - `test/app/e2e/` = Full-stack user journeys (Browser → UI → API → Database)
 
 ## Backend Testing Strategy
@@ -158,55 +155,19 @@ it('finds an existing technology', async () => {
 Set `DATABASE_TEST_URL` to use another server. The database name must end in `_test`, because
 every table is emptied. Without a server the specs are skipped locally and fail in CI.
 
-#### Retired Neo4j specs
+### Layer 4: Integration Tests (`test/integration/`)
 
-`test/server/repositories/neo4j/`, `test/schema/` and the `.feature` specs in `test/integration/`
-test the former database. They stay until the rollback window in
-[ADR-0009](../docs/architecture/decisions/0009-migrate-to-postgresql.md) has passed. Don't add to them.
+**Purpose:** Test what only a running server shows: routing, middleware, auth guards, query parsing and real serialisation
 
-### Layer 4: Backend Integration Tests (`test/integration/`)
-
-**Purpose:** Test complex backend workflows that span multiple layers (without UI)
-
-**Approach:** Use real database and test business logic end-to-end
-- ✅ Test complete business workflows
-- ✅ Test cross-layer interactions (service → repository → database)
-- ✅ Use Gherkin for business-readable scenarios
-- ✅ Use real database with test prefixes
-- ✅ Use Neo4j driver directly
+**Approach:** Send HTTP requests to a real Nitro server with a real database
+- ✅ Test status codes and response shapes
+- ✅ Test that protected routes refuse anonymous requests
 - ❌ Don't test individual layer logic (use layer tests)
 - ❌ Don't test UI (use E2E tests)
 
-**Example:**
-```typescript
-// Test audit trail workflow: create entity → verify audit log created
-Scenario('Creating an audit log entry', ({ When, Then }) => {
-  When('I create an audit log with:', async (dataTable: string) => {
-    const data = parseDataTableAsObject(dataTable)
-    const session = driver.session()
-    await session.run(`
-      CREATE (a:AuditLog {
-        operation: $operation,
-        entityType: $entityType,
-        userId: $userId
-      })
-    `, data)
-  })
-  
-  Then('the audit log should be created successfully', async () => {
-    const session = driver.session()
-    const result = await session.run('MATCH (a:AuditLog) RETURN a')
-    expect(result.records.length).toBeGreaterThan(0)
-  })
-})
+```bash
+npm run test:integration
 ```
-
-**When to use:**
-- Testing workflows that involve multiple services
-- Testing side effects (audit logs, notifications)
-- Testing version constraint enforcement across layers
-- Business acceptance criteria (backend only)
-- Testing database schema and constraints
 
 ### Utility Tests (`test/server/utils/`)
 
@@ -304,7 +265,7 @@ Each layer tests in isolation:
 Always mock the layer below:
 - API tests mock services
 - Service tests mock repositories
-- Repository tests use real database (with test prefixes)
+- Repository tests use a real, separate database
 - Utils tests mock nothing (pure functions)
 - Integration tests mock nothing (real database)
 
@@ -323,7 +284,7 @@ Each test layer has a specific focus:
 - **Service:** Business logic
 - **Repository:** Data access
 - **Utils:** Pure functions
-- **Integration:** End-to-end workflows
+- **Integration:** HTTP behaviour
 
 ## Quick Reference
 
@@ -333,7 +294,7 @@ Each test layer has a specific focus:
 | Service            | Backend        | No  | Repository| No       | Fast     | Business logic     | No      |
 | Repository         | Backend        | No  | None      | Yes      | Medium   | Data queries       | No      |
 | Utils              | Backend        | No  | None      | No       | Fast     | Pure functions     | No      |
-| Backend Integration| Backend        | No  | None      | Yes      | Medium   | Backend workflows  | Yes     |
+| Integration        | Backend        | No  | None      | Yes      | Medium   | HTTP behaviour     | No      |
 | E2E                | Full Stack     | Yes | None      | Yes      | Slow     | User journeys      | Yes     |
 
 ## Integration vs E2E: When to Use Which?
@@ -341,18 +302,20 @@ Each test layer has a specific focus:
 ### Visual Overview
 
 ```
-Backend Integration Tests (test/integration/)
+Integration Tests (test/integration/)
 ┌─────────────────────────────────────────────┐
-│  Test Code                                  │
+│  Test Code (HTTP requests)                  │
+│     ↓                                       │
+│  API Endpoints (Nitro server)               │
 │     ↓                                       │
 │  Service Layer                              │
 │     ↓                                       │
 │  Repository Layer                           │
 │     ↓                                       │
-│  Neo4j Database                             │
+│  PostgreSQL Database                        │
 └─────────────────────────────────────────────┘
-No UI, No Browser, No HTTP Server
-Tests: Business logic workflows
+No UI, No Browser
+Tests: HTTP behaviour
 
 
 E2E Tests (test/app/e2e/)
@@ -369,24 +332,22 @@ E2E Tests (test/app/e2e/)
 │     ↓                                       │
 │  Repository Layer                           │
 │     ↓                                       │
-│  Neo4j Database                             │
+│  PostgreSQL Database                        │
 └─────────────────────────────────────────────┘
 Full Stack: UI + API + Database
 Tests: User journeys and interactions
 ```
 
-### Use Backend Integration Tests when
+### Use Integration Tests when
 
-- Testing business logic across multiple layers
-- Testing database schema and constraints
-- Testing side effects (audit logs, version constraint enforcement)
+- Testing routing, middleware and auth guards
+- Testing query parameter parsing and content types
+- Testing the shape of real responses
 - No UI interaction needed
-- Faster feedback loop desired
 
 **Example scenarios:**
-- "When I create an audit log, it should be linked to the user"
-- "When a technology is approved by all required teams, status should update"
-- "When usage tracking is enabled, USES relationships should be created"
+- "When I create a system without a session, I get a 401"
+- "When I ask for more than 200 systems, the limit is clamped"
 
 ### Use E2E Tests when
 
@@ -403,13 +364,13 @@ Tests: User journeys and interactions
 
 ### Key Differences
 
-| Aspect          | Backend Integration       | E2E                      |
+| Aspect          | Integration               | E2E                      |
 |-----------------|---------------------------|--------------------------|
-| **Entry Point** | Service/Repository layer  | Browser UI               |
-| **Tools**       | Neo4j driver, Vitest      | Playwright, Vitest       |
+| **Entry Point** | API endpoints             | Browser UI               |
+| **Tools**       | HTTP requests, Vitest     | Playwright, Vitest       |
 | **Speed**       | ~100-500ms per test       | ~1-5s per test           |
-| **Setup**       | Database only             | Database + Dev server    |
-| **Scope**       | Backend workflows         | Full stack               |
+| **Setup**       | Database + Dev server     | Database + Dev server    |
+| **Scope**       | Backend over HTTP         | Full stack               |
 | **Perspective** | Developer/System          | End user                 |
 
 ## API Pagination Tests
@@ -470,110 +431,8 @@ npm run test -- --run test/server/api/pagination.spec.ts
 
 ## Test Data Isolation
 
-This section and the next are about the retired Neo4j specs. Postgres specs have their own database.
-
-Neo4j Community Edition doesn't support multiple databases, so tests share the same database as development. Tests use namespace-based isolation with a strict prefixing convention.
-
-### Prefix Convention
-
-All test data MUST use the pattern: `test_<feature>_`
-
-```typescript
-const TEST_PREFIX = 'test_component_repo_'
-
-// Create test data with prefix
-await session.run(`
-  CREATE (c:Component {name: $name})
-`, { name: `${TEST_PREFIX}react` })
-```
-
-Keep prefixes unique per test file or feature to avoid collisions.
-
-### Cleanup Mechanisms
-
-**Global setup** (`test/setup/global-setup.ts`) runs once before all tests and removes nodes with properties starting with `test_`:
-
-```cypher
-MATCH (n)
-WHERE any(prop IN keys(n) WHERE toString(n[prop]) STARTS WITH 'test_')
-DETACH DELETE n
-```
-
-**Individual tests** should clean up in `afterAll` or `beforeEach` hooks using the helpers in `test/helpers/db-cleanup.ts`:
-
-```typescript
-import { cleanupTestData, verifyCleanDatabase } from '../helpers/db-cleanup'
-
-beforeEach(async () => {
-  await cleanupTestData(driver, { prefix: TEST_PREFIX })
-})
-
-afterAll(async () => {
-  await cleanupTestData(driver, { prefix: TEST_PREFIX })
-  await driver.close()
-})
-```
-
-### Environment Variables
-
-```bash
-# Default (uses development database)
-NEO4J_DATABASE=neo4j
-
-# For Neo4j Enterprise Edition with multi-database support (optional)
-NEO4J_TEST_DATABASE=test
-```
-
-## Database Cleanup Helpers
-
-Available in `test/helpers/db-cleanup.ts`:
-
-### `cleanupTestData(driver, options)`
-
-```typescript
-// Clean by prefix
-await cleanupTestData(driver, { prefix: 'test_myfeature_' })
-
-// Clean specific labels
-await cleanupTestData(driver, { prefix: 'test_myfeature_', labels: ['User', 'Team'] })
-
-// Clean all test data
-await cleanupTestData(driver, { deleteAll: true })
-```
-
-### `verifyCleanDatabase(driver, prefix)`
-
-```typescript
-const isClean = await verifyCleanDatabase(driver, 'test_myfeature_')
-expect(isClean).toBe(true)
-```
-
-### `createCleanup(driver, options)`
-
-```typescript
-const cleanup = createCleanup(driver, { prefix: 'test_myfeature_' })
-afterAll(cleanup)
-```
-
-### `createIsolatedTest(driver, prefix)`
-
-```typescript
-const { session, cleanup } = await createIsolatedTest(driver, 'test_myfeature_')
-try {
-  await session.run('CREATE (n:Test {name: $name})', { name: 'test_myfeature_node' })
-} finally {
-  await cleanup()
-}
-```
-
-### `snapshotDatabase(driver)` and `compareSnapshots(before, after)`
-
-```typescript
-const before = await snapshotDatabase(driver)
-// ... code that shouldn't modify database
-const after = await snapshotDatabase(driver)
-expect(compareSnapshots(before, after)).toBe(true)
-```
+Repository specs use a separate database, `polaris_test`, and empty every table before each test. Test data needs no
+prefixes or cleanup. See [Layer 3](#layer-3-repository-tests-testserverrepositories).
 
 ## Coverage Configuration
 
@@ -592,7 +451,7 @@ These patterns are excluded (configured in `vitest.config.ts`):
 - `node_modules/**`, `dist/**`, `.nuxt/**`, `.output/**`
 - `**/*.d.ts`, `**/*.config.*`, `**/mockData/**`
 - `test/**`, `app/pages/**`, `app/components/**`, `app/plugins/**`
-- `server/api/**`, `server/database/queries/**`
+- `server/api/**`
 - `schema/scripts/**`, `server/scripts/**`
 
 ### Thresholds
@@ -819,7 +678,7 @@ npm run test:server:repositories
 npm run test:server:utils
 npm run test:server:middleware
 
-# Backend integration tests (cross-layer workflows, no UI)
+# Integration tests (HTTP requests to a running server)
 npm run test:integration
 
 # Frontend component/page/util tests (no server needed)
@@ -841,7 +700,7 @@ npm run test:vitest-ui
 ### Test Script Naming Convention
 
 - `test:server:*` - Backend unit tests (isolated layers)
-- `test:integration` - Backend integration tests (cross-layer, no UI)
+- `test:integration` - HTTP tests against a running server (no UI)
 - `test:app:unit` - Frontend tests that need no server (everything in `test/app` except `e2e`)
 - `test:app:e2e` - Frontend E2E tests (full-stack with UI)
 - `test:unit` - All unit tests (fast feedback)
@@ -852,7 +711,7 @@ npm run test:vitest-ui
 Tests are organized by category using tags in feature files:
 
 - `@api` - API integration tests (require server)
-- `@model` - Database/model tests (require Neo4j)
+- `@model` - Database/model tests (require PostgreSQL)
 - `@ui` - UI/E2E tests (require server + browser)
 - `@unit` - Unit tests (no external dependencies)
 - `@integration` - Integration tests
@@ -981,7 +840,7 @@ Gherkin data tables provide a way to pass structured data to test steps. This pr
 
 **Import the parser:**
 ```typescript
-import { parseDataTable, parseDataTableAsObject } from '../helpers/data-table-parser'
+import { parseDataTable, parseDataTableAsObject } from '../fixtures/data-table-parser'
 ```
 
 ### Example 1: Multi-Row Data Tables
@@ -1003,11 +862,7 @@ Given('the following teams exist:', async (dataTable: string) => {
   //   { name: 'Frontend Team', email: 'frontend@example.com' }
   // ]
   
-  for (const team of teams) {
-    await session.run(`
-      CREATE (t:Team {name: $name, email: $email})
-    `, team)
-  }
+  for (const team of teams) await createTeam(team)
 })
 ```
 
@@ -1028,14 +883,7 @@ When('I create an audit log with:', async (dataTable: string) => {
   const data = parseDataTableAsObject(dataTable)
   // data = { operation: 'CREATE', entityType: 'Technology', userId: 'user123' }
   
-  await session.run(`
-    CREATE (a:AuditLog {
-      operation: $operation,
-      entityType: $entityType,
-      userId: $userId,
-      timestamp: datetime()
-    })
-  `, data)
+  await createAuditLog(data)
 })
 ```
 
@@ -1050,20 +898,13 @@ Given the "Backend Team" approves "Java" with:
 
 **Spec file:**
 ```typescript
-import { parseDataTableAsFirstRow } from '../helpers/data-table-parser'
+import { parseDataTableAsFirstRow } from '../fixtures/data-table-parser'
 
 Given('the "Backend Team" approves "Java" with:', async (dataTable: string) => {
   const config = parseDataTableAsFirstRow(dataTable)
   // config = { status: 'approved', versionConstraint: '>=17' }
   
-  await session.run(`
-    MATCH (team:Team {name: 'Backend Team'})
-    MATCH (tech:Technology {name: 'Java'})
-    CREATE (team)-[:APPROVES {
-      status: $status,
-      versionConstraint: $versionConstraint
-    }]->(tech)
-  `, config)
+  await approve('Backend Team', 'Java', config)
 })
 ```
 
@@ -1084,49 +925,5 @@ Given('the "Backend Team" approves "Java" with:', async (dataTable: string) => {
 4. **Type safety** - Define interfaces for your data structures
 5. **Reusable steps** - Create helper functions for common data table patterns
 
-### Complete Example with Background
-
-```typescript
-import { parseDataTable, parseDataTableAsObject } from '../helpers/data-table-parser'
-import { loadFeature, describeFeature } from '@amiceli/vitest-cucumber'
-
-const feature = await loadFeature('./test/model/features/example.feature')
-
-describeFeature(feature, ({ Background, Scenario }) => {
-  let teams: Array<{ name: string; email: string }>
-  let session: Session
-
-  Background(({ Given, And }) => {
-    Given('a Neo4j database is available', () => {
-      expect(driver).toBeDefined()
-    })
-
-    And('the following teams exist:', async (dataTable: string) => {
-      teams = parseDataTable(dataTable)
-      session = driver.session()
-      
-      for (const team of teams) {
-        await session.run(`
-          CREATE (t:Team {name: $name, email: $email})
-        `, team)
-      }
-    })
-  })
-
-  Scenario('Test with background data', ({ When, Then }) => {
-    When('I query teams', async () => {
-      // Teams are already created in Background
-      const result = await session.run('MATCH (t:Team) RETURN t')
-      expect(result.records.length).toBeGreaterThan(0)
-    })
-
-    Then('all teams should exist', () => {
-      expect(teams.length).toBeGreaterThan(0)
-    })
-  })
-})
-```
-
 For more examples, see:
-- `test/helpers/data-table-parser.spec.ts` - Comprehensive unit tests
-- `test/model/usage-tracking.spec.ts` - Real-world usage examples
+- `test/server/utils/data-table-parser.spec.ts`

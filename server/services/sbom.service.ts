@@ -180,7 +180,7 @@ export class SBOMService {
     // 8. Audit log for SBOM import: one summary entry, plus one entry per
     // newly-added component so "who introduced component X" can be answered
     // directly. Updated (already-tracked) components are intentionally not
-    // audited individually — see create-component-added-audit-logs.cypher.
+    // audited individually.
     await this.sbomRepo.createAuditLog({
       systemName: system.name,
       userId: input.userId,

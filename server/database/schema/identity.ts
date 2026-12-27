@@ -18,7 +18,7 @@ export const users = pgTable('users', {
   status: text('status', { enum: ['active', 'pending'] }).notNull().default('active'),
   inviteToken: text('invite_token'),
   inviteExpiresAt: timestamptz('invite_expires_at'),
-  // Nullable because some existing Neo4j records have no creation time.
+  // Nullable because records copied from Neo4j can have no creation time.
   createdAt: timestamptz('created_at').defaultNow(),
   lastLogin: timestamptz('last_login')
 }, table => [
@@ -34,7 +34,7 @@ export const teams = pgTable('teams', {
   name: text('name').notNull().unique(),
   email: text('email'),
   responsibilityArea: text('responsibility_area'),
-  // Nullable because some existing Neo4j records have no creation time.
+  // Nullable because records copied from Neo4j can have no creation time.
   createdAt: timestamptz('created_at').defaultNow()
 })
 

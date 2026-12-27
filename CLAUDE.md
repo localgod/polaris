@@ -10,13 +10,12 @@ there; this file holds only Claude Code-specific guidance.
 
 ## MCP Servers
 
-Five MCP servers are configured in `.mcp.json`:
+Four MCP servers are configured in `.mcp.json`:
 
 | Server | Purpose |
 | ------ | ------- |
-| `local-model` | Local Qwen3 14B served by Ollama on the host (`host.docker.internal:11434`) — offloads mechanical tasks (lint, docs, commit/PR text, Cypher drafting, snippet review) so the main model doesn't burn context on raw tool output. Test diagnosis is *not* handled here — see `test-runner` under Agents below |
+| `local-model` | Local Qwen3 14B served by Ollama on the host (`host.docker.internal:11434`) — offloads mechanical tasks (lint, docs, commit/PR text, snippet review) so the main model doesn't burn context on raw tool output. Test diagnosis is *not* handled here — see `test-runner` under Agents below |
 | `code-review-graph` | Persistent Tree-sitter–derived knowledge graph of this repo — structural code search, impact analysis, and review context, cheaper and more accurate than Grep/Read for "who calls/imports/tests this" questions |
-| `neo4j` | Direct Bolt connection to the former database (`bolt://localhost:7687`). The application uses PostgreSQL now (ADR-0009), so this only shows old data |
 | `chrome-devtools` | Google's Chrome DevTools MCP — drives a real headless Chromium binary (Playwright's, resolved at launch by `.claude/mcp/chrome-devtools.sh`) via accessibility-tree snapshots for clicking, filling forms, and navigating, plus DevTools protocol tools: network request inspection, performance traces, console output. Default choice for verifying a UI change actually works end-to-end (e.g. a modal save button) instead of trusting a code read alone |
 | `nuxt-ui` | Official remote Nuxt UI MCP server (`https://ui.nuxt.com/mcp`, HTTP, no auth) — live component/composable API docs (props, slots, events), examples, icon search and migration guides for `@nuxt/ui` v4 |
 
@@ -36,20 +35,9 @@ that is a fallback only, never the default.**
 | `generate_docs` | `npm run docs:api` via Bash — reports what changed or diagnoses the failure |
 | `draft_commit_message` | Writing commit messages manually — pass `git diff HEAD` |
 | `create_pr_body` | Writing PR descriptions manually — pass `git diff main...HEAD` |
-| `draft_cypher` | Writing Cypher queries from scratch — describe what you need in plain English |
 | `review_snippet` | First-pass review before a deep dive — flags convention violations |
 | `summarize_code` | Reading an unfamiliar file line-by-line — get a quick overview first |
 | `ask_local_model` | General free-form question to offload from the main model |
-
-### neo4j
-
-Direct Cypher access to the former database, for checking the data that `npm run db:copy` copies. It does **not** show what the application reads or writes. For that, query PostgreSQL (`DATABASE_URL`):
-
-| Tool | Use when |
-| ---- | -------- |
-| `execute_query` | Run an arbitrary read/write Cypher query against the old DB |
-| `create_node` | Create a single node (e.g. seeding/fixing data by hand) |
-| `create_relationship` | Create a single relationship between existing nodes |
 
 ### nuxt-ui
 
@@ -152,8 +140,7 @@ this keeps each run's output small enough to summarize accurately:
 4. `npm run test:server:utils`
 5. `npm run test:server:middleware`
 6. `npm run test:app:unit`
-7. `npx vitest run test/schema`
-8. `npx vitest run test/app/e2e`
+7. `npx vitest run test/app/e2e`
 
 Together these cover the same suite as `npm run test` (everything except
 `test/integration/**`).

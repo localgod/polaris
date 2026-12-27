@@ -9,17 +9,14 @@ const MODEL_URL = "http://host.docker.internal:11434/v1/chat/completions";
 const DEFAULT_MODEL = "qwen3:14b";
 const PROJECT_ROOT = "/workspaces/polaris";
 const PR_TEMPLATE_PATH = `${PROJECT_ROOT}/.github/PULL_REQUEST_TEMPLATE.md`;
-const GRAPH_SCHEMA_PATH = `${PROJECT_ROOT}/.claude/mcp/graph-schema.md`;
-
-const graphSchema = await readFile(GRAPH_SCHEMA_PATH, "utf-8").catch(() => "");
 
 const POLARIS_CONTEXT = `You are a coding assistant supporting development of "Polaris", an enterprise technology catalog and SBOM tracking application.
 
-Tech stack: Nuxt 4, Vue 3, TypeScript, Neo4j graph database, @nuxt/ui, Vitest, Zod.
-Architecture: 3-layer API (endpoints → services → repositories), Cypher queries in .cypher files.
-Graph model: Technology, Component, System, Team, VersionConstraint, AuditLog, ImportJob, HealthSnapshot nodes.
-Key relationships: STEWARDED_BY (Team→Technology), OWNS (Team→System), APPROVES (Team→Technology, carries TIME framework attributes), IS_VERSION_OF (Component→Technology), USES (System→Component), DEPENDS_ON (Component→Component), GOVERNS (VersionConstraint→Technology).
-There is no Platform node (removed, ADR-0007) and no Policy node (renamed to VersionConstraint) — do not reference either.`;
+Tech stack: Nuxt 4, Vue 3, TypeScript, PostgreSQL with Drizzle ORM, @nuxt/ui, Vitest, Zod.
+Architecture: 3-layer API (endpoints → services → repositories), Drizzle queries in repositories, tables defined in server/database/schema/.
+Main tables: technologies, components, systems, teams, users, version_constraints, technology_policies, policy_exceptions, violations, waivers, audit_logs.
+Key links: technologies.steward_team_id, systems.owner_team_id, components.technology_id, system_components (usage, carries is_direct), component_dependencies, version_constraint_technologies.
+There is no platform concept (removed, ADR-0007), and version constraints are not called policies — do not reference either.`;
 
 // qwen3 is a "thinking" model — it spends a variable, often large, chunk of
 // the token budget on chain-of-thought (returned separately as `reasoning`)
@@ -123,7 +120,7 @@ server.tool(
   "First-pass code review against Polaris conventions. Flags bugs, missing patterns, auth omissions. Use before deep-diving into a complex change.",
   {
     code: z.string().describe("Code to review"),
-    focus: z.string().optional().describe("Optional: specific concern (e.g. 'Neo4j query correctness', 'error handling')"),
+    focus: z.string().optional().describe("Optional: specific concern (e.g. 'query correctness', 'error handling')"),
   },
   async ({ code, focus }) => {
     const system = `${POLARIS_CONTEXT}
@@ -133,7 +130,7 @@ Review code for the Polaris project. Flag:
 - Missing error handling (use sendBadRequest/sendNotFound/sendConflict helpers, not raw throw)
 - Response shape violations (must use sendSuccess/sendCreated/sendNoContentResponse)
 - Auth guard omissions (requireAuth/requireSuperuser must be called at the top of handlers)
-- Cypher query issues (missing parameterization, missing DETACH DELETE, unindexed lookups)
+- Query issues (values concatenated into sql.raw, N+1 queries, multi-step writes outside a transaction)
 - TypeScript issues (implicit any, missing return types on exported functions)
 - 3-layer violations (e.g. business logic in an endpoint, DB queries in a service)
 
@@ -142,35 +139,7 @@ Be direct. List issues only — no praise, no preamble. If no issues, say "LGTM"
   }
 );
 
-// 4. Draft Cypher query
-server.tool(
-  "draft_cypher",
-  "Draft a Neo4j Cypher query for the Polaris graph schema from a plain English description.",
-  {
-    description: z.string().describe("What data you need (e.g. 'find all technologies owned by a team with their approval status')"),
-    queryType: z.enum(["read", "write", "migration"]).optional().describe("Type of query (default: read)"),
-  },
-  async ({ description, queryType = "read" }) => {
-    const system = `${POLARIS_CONTEXT}
-
-Write Cypher queries using the exact schema below.
-
-${graphSchema}
-
-Conventions:
-- Always use parameters ($param) — never string interpolation
-- Use OPTIONAL MATCH for nullable relationships
-- Prefer named RETURN columns over full nodes
-- Pagination: SKIP toInteger($offset) LIMIT toInteger($limit)
-- Dynamic ORDER BY: use {{ORDER_BY}} placeholder (replaced at runtime by injectOrderBy())
-- Migration queries: use CALL {} blocks for batching large updates
-
-Output only the Cypher query. No explanation unless asked.`;
-    return text(await callModel(system, `Query type: ${queryType}\n\n${description}`));
-  }
-);
-
-// 5. Draft commit message
+// 4. Draft commit message
 server.tool(
   "draft_commit_message",
   "Draft a conventional commit message from a git diff. Infers type and scope, writes subject + optional body. Aligned with the project PR template change types.",
@@ -186,7 +155,7 @@ Write a git commit message following Conventional Commits.
 Types (aligned with the project PR template):
 - fix:      bug fix (non-breaking)
 - feat:     new feature (non-breaking)
-- schema:   Neo4j migration or schema change
+- schema:   database migration or schema change
 - refactor: restructure with no behaviour change
 - test:     adding or fixing tests
 - docs:     documentation only
@@ -197,7 +166,7 @@ Format:
 
 <optional body: WHY, not WHAT. Bullet points. Only include if the change is non-obvious.>
 
-Scope examples: technology, sbom, auth, neo4j, ci, components, api
+Scope examples: technology, sbom, auth, db, ci, components, api
 Subject: imperative mood ("add" not "added"), no period at end.
 Output the commit message only — no preamble.`;
 
@@ -207,7 +176,7 @@ Output the commit message only — no preamble.`;
   }
 );
 
-// 6. Draft PR body + title
+// 5. Draft PR body + title
 server.tool(
   "create_pr_body",
   "Fill in the Polaris PR template from a git diff. Returns a suggested title and completed PR body ready for `gh pr create --title ... --body ...`.",
@@ -246,7 +215,7 @@ Then a blank line, then the filled PR body.`;
   }
 );
 
-// 7. Run lint and summarize
+// 6. Run lint and summarize
 server.tool(
   "run_lint",
   "Run ESLint and return a grouped summary of issues. More actionable than reading raw ESLint output.",
@@ -277,7 +246,7 @@ No preamble. Bullet list.`;
   }
 );
 
-// 8. Run markdown lint and summarize
+// 7. Run markdown lint and summarize
 server.tool(
   "run_mdlint",
   "Run markdownlint and return a grouped summary of issues. Prefer this over running npm run mdlint manually.",
@@ -308,7 +277,7 @@ No preamble. Bullet list.`;
   }
 );
 
-// 9. Generate OpenAPI docs
+// 8. Generate OpenAPI docs
 server.tool(
   "generate_docs",
   "Generate the OpenAPI docs (public/openapi.json) and report whether anything changed, or diagnose the failure. Prefer this over running npm run docs:api manually.",

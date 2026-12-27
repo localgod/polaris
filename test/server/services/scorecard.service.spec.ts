@@ -224,7 +224,7 @@ describe('[pin] ScorecardService', () => {
 
     it('treats an "unknown" compliance status as unclassified for TIME coverage', async () => {
       // An APPROVES relationship with a time value outside the recognized TIME enum
-      // maps to complianceStatus 'unknown' (teams/find-usage.cypher) — it is not
+      // maps to complianceStatus 'unknown' — it is not
       // counted in summary.unapproved, so coverage must be derived from usage.usage
       // rather than relying on summary.unapproved alone.
       vi.mocked(TeamRepository.prototype.findByName).mockResolvedValue(mockTeam)

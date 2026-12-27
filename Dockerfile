@@ -36,7 +36,6 @@ RUN CDXGEN_VERSION=$(node -p "require('/tmp/package-lock.json').packages['node_m
 # ---
 
 # The migration scripts only need these packages, again at the lockfile's versions.
-# neo4j-driver is for copying the data out of Neo4j (ADR-0009).
 FROM node:24-alpine AS migrator-deps
 
 WORKDIR /deps
@@ -44,7 +43,7 @@ WORKDIR /deps
 COPY package-lock.json /tmp/package-lock.json
 
 RUN LOCK=/tmp/package-lock.json \
-  && PACKAGES=$(node -p "['tsx', 'drizzle-orm', 'postgres', 'neo4j-driver'].map(name => name + '@' + require('$LOCK').packages['node_modules/' + name].version).join(' ')") \
+  && PACKAGES=$(node -p "['tsx', 'drizzle-orm', 'postgres'].map(name => name + '@' + require('$LOCK').packages['node_modules/' + name].version).join(' ')") \
   && echo '{"private":true}' > package.json \
   && npm install --omit=dev --ignore-scripts --no-audit --no-fund $PACKAGES \
   && npm cache clean --force
@@ -83,7 +82,7 @@ FROM node:24-alpine AS migrator
 
 WORKDIR /app
 
-# package.json is kept for its scripts: npm run db:migrate and npm run db:copy
+# package.json is kept for its db:migrate script
 COPY package.json .npmrc ./
 COPY --from=migrator-deps /deps/node_modules ./node_modules
 

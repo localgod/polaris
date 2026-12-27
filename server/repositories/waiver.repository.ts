@@ -40,7 +40,7 @@ export interface WaiverForRevoke {
 }
 
 
-/** Names the Neo4j version reports, taken from its node labels. */
+/** Type names used in API responses. */
 const LABELS: Record<ViolationType, string> = {
   license: 'LicenseViolation',
   compliance: 'ComplianceViolation',
