@@ -19,6 +19,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.6.238] - 2026-12-27
+
+## What's Changed
+
+* chore(db): remove the retired Neo4j code @localgod (#1138)
+
+## 🔧 Maintenance
+
+* chore: release v0.6.237 @[github-actions[bot]](https://github.com/apps/github-actions) (#1137)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.237...v0.6.238
+
 ## [0.6.237] - 2026-12-27
 
 ## What's Changed
