@@ -292,7 +292,7 @@ Repository specs use a separate database, so test data needs no prefixes. See th
 
 - `server/database/schema/` defines the tables. It is the source of truth.
 - `server/database/migrations/` holds the generated SQL migrations.
-- `schema/scripts/` holds the migration, seeding and data copy scripts, and `schema/fixtures/` their data.
+- `schema/scripts/` holds the migration and seeding scripts, and `schema/fixtures/` their data.
 
 ### Migrations
 
@@ -302,9 +302,6 @@ Repository specs use a separate database, so test data needs no prefixes. See th
 
 Commit the schema change and its migration together. CI fails if they don't match.
 There are no down migrations: undo a change with a new migration.
-
-`schema/migrations/` holds the migrations of the former Neo4j database. Don't add to them
-([ADR-0009](docs/architecture/decisions/0009-migrate-to-postgresql.md)).
 
 ### Database Seeding
 
@@ -437,7 +434,7 @@ Every pull request runs:
 
 ### Databases in CI
 
-Repository, integration and end-to-end tests run against PostgreSQL 17. Neo4j also starts for the layers that still have specs of the former database.
+Repository, integration and end-to-end tests run against PostgreSQL 17.
 
 ### Coverage Reports
 
@@ -455,7 +452,6 @@ The dev container automatically provides:
 - Node.js 24
 - Docker CLI wired to the host daemon
 - PostgreSQL 17 (auto-starts)
-- Neo4j 5.26 (auto-starts), only to copy old data from
 - Environment variables (`.env` auto-created)
 - Dependencies (`npm ci`, auto-installed) and Playwright Chromium
 - Claude Code CLI plus the MCP servers in `.mcp.json`
@@ -805,15 +801,12 @@ The project implements a Technology Catalog with SBOM support.
 - `docs/architecture/decisions/0004-technology-requires-component.md` - Why Technology requires a Component
 - `docs/architecture/decisions/0007-remove-platform-concept.md` - Why the (now-removed) Platform exception was dropped
 - `docs/sbom-schema-design.md` - SBOM schema design
-- `schema/fixtures/example-queries.cypher` - Query examples
 
 ## Architecture Principles
 
 1. **Separation of Concerns** - Schema management is independent from application code
 2. **Standalone Migrations** - Database schema managed via CLI tools
-3. **Connection Available** - Neo4j accessible in Nuxt via `nuxt-neo4j` module
-4. **Backend Service** - Neo4j runs as a backend service (Bolt protocol only)
-5. **Idempotent Operations** - Migrations and seeding can run multiple times safely
+3. **Idempotent Operations** - Migrations and seeding can run multiple times safely
 
 ## Architecture Decision Records (ADRs)
 
@@ -859,8 +852,8 @@ Create an ADR when making decisions about:
 ### Example ADRs
 
 See `docs/architecture/decisions/` for examples:
-- ADR-0001: Use Neo4j for Graph Database
 - ADR-0002: Implement Service Layer Pattern
+- ADR-0009: Migrate Persistence from Neo4j to PostgreSQL
 
 ### Benefits
 

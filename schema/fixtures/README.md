@@ -142,4 +142,4 @@ docker compose -f .devcontainer/docker-compose.yml ps postgres
 
 ### Missing relationships
 
-Ensure referenced entities exist. For example, an approval requires both the team and technology to exist in the fixture data.
+Ensure referenced entities exist. For example, each `ownerTeam` must be one of the `teams`.

@@ -4,34 +4,34 @@ Focus reviews on **runtime failures and production risks**. Skip style, naming, 
 
 ## Stack context
 
-- Nuxt 4 (Vue 3 + TypeScript, `type: "module"`) + Neo4j 5 Community (Bolt protocol)
-- 3-layer server pattern: `server/api` → `server/services` → `server/repositories` → `server/database/queries/*.cypher`
+- Nuxt 4 (Vue 3 + TypeScript, `type: "module"`) + PostgreSQL 17 through Drizzle ORM and postgres.js
+- 3-layer server pattern: `server/api` → `server/services` → `server/repositories`, with tables in `server/database/schema/`
 - Auth via `@sidebase/nuxt-auth` (GitHub OAuth) plus Bearer API tokens; handlers guard themselves with the `requireAuth` / `requireRole` / `requireSuperuser` auto-imported helpers — there is no global auth middleware
-- Idempotent migrations in `schema/`; test isolation via `test_<feature>_` node prefixes
+- Generated migrations in `server/database/migrations/`; repository specs use their own database
 
 ---
 
 ## Flag these — runtime failure patterns
 
-### Neo4j / Cypher
+### PostgreSQL / Drizzle
 
-**Relationship-safe deletes**
-`DELETE n` throws at runtime if the node has relationships. Flag any `DELETE` that isn't `DETACH DELETE` unless the caller explicitly guarantees no relationships exist.
+**SQL built from input**
+Values interpolated in Drizzle's `sql` template become parameters and are safe. `sql.raw` and string concatenation are not. Flag either when client input can reach it.
 
-**Unbounded queries**
-`MATCH (n:Label)` without `LIMIT` on large collections will exhaust memory or hit the query timeout. Flag in any non-administrative read path.
+**Lost table prefix in subqueries**
+In a single-table select, Drizzle drops the table prefix from columns inside `sql` in the selection, so a correlated subquery can silently compare a column with itself. Flag these unless `"table"."column"` is written by hand.
 
-**Cypher built by string interpolation**
-Parameters are safe; template literals or string concatenation that embed values directly into Cypher are injection risks and bypass Neo4j's type system. Flag any Cypher constructed outside of parameterized queries.
+**Too many parameters or duplicate keys**
+A statement takes at most 65,535 parameters: flag bulk inserts without `chunk` and long id lists without `anyId`. `ON CONFLICT DO UPDATE` fails if one statement holds the same key twice: flag upserts that don't remove duplicates first.
 
-**Null node dereference**
-`MATCH ... WHERE` returns nothing if no node matches — it doesn't throw. Flag code that accesses properties on a query result without a null/undefined guard.
+**Failed statement inside a transaction**
+One failed statement aborts the whole transaction, even if the error is caught. Flag best-effort writes that don't use a savepoint (`auditBestEffort`).
 
-**Unindexed WHERE clauses**
-`MATCH (n:Label) WHERE n.newProp = $val` on a property with no index does a full graph scan. Flag new filter predicates on properties that have no corresponding `CREATE INDEX IF NOT EXISTS` in a migration.
+**Missing row**
+A select returns an empty array if nothing matches. Flag code that uses the first row without checking it.
 
-**Missing batching on bulk writes**
-`MATCH (n:Label) SET n.x = $val` over an unbounded set will hit memory limits. Flag un-batched bulk mutations; suggest `CALL { … } IN TRANSACTIONS OF 500 ROWS`.
+**Unbounded or unindexed queries**
+Flag list reads without a limit, and new filters or foreign keys on large tables without an index.
 
 ---
 
@@ -54,26 +54,26 @@ Flag routes that spread or pass `event.body` / query params directly to a servic
 ### Service / repository layer
 
 **Multi-step writes outside a transaction**
-Operations that write to several nodes or relationships and can partially fail need a single transaction boundary. Flag sequential `await repository.*()` write calls that are not wrapped in a transaction.
+Operations that write to several rows or tables and can partially fail need a single transaction boundary. Flag sequential `await repository.*()` write calls that are not wrapped in a transaction.
 
 **N+1 queries**
 A `for…of` loop that calls a repository method per iteration is an N+1. Flag these; suggest a single batched query instead.
 
 **Business logic in repositories**
-Repositories translate between the app and Neo4j only. Conditional defaults, fallbacks, or orchestration logic in a repository obscures where bugs originate. Flag it and suggest moving to the service layer.
+Repositories translate between the app and the database only. Conditional defaults, fallbacks, or orchestration logic in a repository obscures where bugs originate. Flag it and suggest moving to the service layer.
 
 ---
 
 ### Migrations
 
-**Non-idempotent scripts**
-Migrations are re-run in CI. `CREATE CONSTRAINT` / `CREATE INDEX` without `IF NOT EXISTS` will fail on a second run. `CREATE` instead of `MERGE` on seed-like data will duplicate nodes. Flag both.
+**Schema and migration out of step**
+A change in `server/database/schema/` needs a generated migration in the same PR. Flag edits to a migration that has already been applied.
 
-**Missing `.down.cypher`**
-Every `.up.cypher` needs a matching rollback. Flag missing down scripts.
+**Changes that fail on existing data**
+`NOT NULL` without a default, new unique constraints and type changes fail if current rows break them, and that stops the deploy. Flag these without a step that fixes the data first.
 
-**Destructive operations without a safety comment**
-`DETACH DELETE` or `REMOVE n.property` in a migration will delete production data on re-deploy. Flag these without an explicit `// intentional, irreversible` comment and a preceding count check.
+**Destructive operations**
+There are no down migrations. Flag dropped tables or columns that aren't mentioned in the PR, and that the running version still reads.
 
 ---
 
@@ -83,7 +83,7 @@ Every `.up.cypher` needs a matching rollback. Flag missing down scripts.
 An `async` function whose returned Promise is not awaited will silently drop errors. Flag unawaited calls, especially inside middleware, event handlers, and `setup()`.
 
 **`as` casts on unverified data**
-`someValue as MyType` with no runtime check is a latent crash if the actual shape differs — common with Neo4j query results or external API responses. Flag casts that skip validation.
+`someValue as MyType` with no runtime check is a latent crash if the actual shape differs — common with raw SQL results or external API responses. Flag casts that skip validation.
 
 **Non-nullable access on optional fields**
 Accessing `.property` on a value typed as `T | undefined | null` without narrowing first will throw at runtime. Flag these.

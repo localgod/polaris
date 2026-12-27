@@ -33,8 +33,7 @@ checks pass.
    3. `npm run test:server:repositories`
    4. `npm run test:server:api`
    5. `npm run test:app`
-   6. `npx vitest run test/schema`
-   7. `npx vitest run test/app/e2e`
+   6. `npx vitest run test/app/e2e`
 
    Together these cover the same suite as `npm run test` (everything except
    `test/integration/**`).

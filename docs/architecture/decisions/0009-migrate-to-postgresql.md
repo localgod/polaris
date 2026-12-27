@@ -6,6 +6,10 @@
 
 Date: 2026-12-26
 
+**Completed** 2026-12-27. The cutover shipped in v0.6.236. Copying the production data ran out of memory, so production
+started with an empty database. The Neo4j code and `npm run db:copy` have since been removed; v0.6.237 is the last
+version that has them. Paths and commands below that involve Neo4j refer to that version.
+
 ## Context
 
 ADR-0001 chose Neo4j for relationship-heavy queries and dependency traversal. In practice the application uses few graph features. Of about 200 Cypher query files, one is recursive (`components/find-dependencies-recursive.cypher`); the rest are fixed joins.

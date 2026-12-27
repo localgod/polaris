@@ -14,7 +14,7 @@ Perform a thorough, risk-aware code review using the knowledge graph.
 3. For each high-risk function, run `query_graph` with pattern="tests_for" to check test coverage.
 4. Run `get_impact_radius` to understand the blast radius.
 5. For any untested changes, suggest specific test cases.
-6. Check the changed code against [runtime-risks.md](runtime-risks.md) — the Polaris-specific runtime failure patterns (Cypher, auth, migrations, async, SSR) to flag and the noise not to flag.
+6. Check the changed code against [runtime-risks.md](runtime-risks.md) — the Polaris-specific runtime failure patterns (SQL, auth, migrations, async, SSR) to flag and the noise not to flag.
 
 ### Output Format
 

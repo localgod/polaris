@@ -23,9 +23,6 @@ fi
 git config --global --get-all safe.directory | grep -qx /workspaces/polaris \
     || git config --global --add safe.directory /workspaces/polaris
 
-# ── Neo4j data directories (persistent bind mounts) ─────────────────────────
-mkdir -p /workspaces/polaris/.data/neo4j/{data,logs,import,plugins}
-
 # ── Claude Code config volume ────────────────────────────────────────────────
 # devcontainer.json mounts a named volume at /home/node/.claude so login and
 # memory survive rebuilds. Docker creates an empty volume root-owned, which would
@@ -84,14 +81,6 @@ if command -v uv >/dev/null 2>&1; then
 else
     echo "⚠️  uv unavailable; skipping Python tools (code-review-graph MCP server will be unavailable)"
 fi
-
-# ── npm global tools ─────────────────────────────────────────────────────────
-# mcp-neo4j: MCP server for direct Neo4j Cypher queries from Claude Code.
-# The Claude Code CLI itself comes from the claude-code devcontainer feature.
-# MCP servers are registered in the project's .mcp.json, not here.
-echo "📦 Installing npm global tools..."
-npm install -g @alanse/mcp-neo4j-server --quiet
-echo "✅ npm global tools installed"
 
 # ── code-review-graph knowledge graph ────────────────────────────────────────
 # The graph DB lives in .code-review-graph/graph.db which is bind-mounted from

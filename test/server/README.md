@@ -16,7 +16,7 @@ This folder contains the server-side tests organized by layer. Keep this README 
 
 - API: `test/server/api/` — read `test/server/api/README.md` for examples and BDD patterns.
 - Services: `test/server/services/` — read `test/server/services/README.md` for service-level testing patterns.
-- Repositories: `test/server/repositories/` — read `test/server/repositories/README.md` for DB tests and cleanup patterns.
+- Repositories: `test/server/repositories/` — read `test/server/repositories/README.md` for DB test patterns.
 
 ## Scripts
 
@@ -32,7 +32,7 @@ npm test
 
 ## Test isolation
 
-Repository tests require a running Neo4j instance (the devcontainer config starts one). Use the `test_` prefix pattern and provided cleanup helpers when writing repository tests. See `test/server/repositories/README.md` for details.
+Repository tests require PostgreSQL (the devcontainer starts it). They use their own database, which is emptied before each test, so test data needs no prefixes. See `test/server/repositories/README.md` for details.
 
 ## Links
 

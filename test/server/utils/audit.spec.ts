@@ -66,7 +66,7 @@ describe('[contract] auditFailedOperation', () => {
   })
 
   it('never throws when the audit write itself fails', async () => {
-    mockCreate.mockRejectedValue(new Error('Neo4j unavailable'))
+    mockCreate.mockRejectedValue(new Error('Database unavailable'))
 
     await expect(auditFailedOperation(mockEvent(), {
       operation: 'DELETE',
@@ -124,7 +124,7 @@ describe('[contract] auditSensitiveRead', () => {
   })
 
   it('never throws when the audit write itself fails', async () => {
-    mockCreate.mockRejectedValue(new Error('Neo4j unavailable'))
+    mockCreate.mockRejectedValue(new Error('Database unavailable'))
 
     await expect(auditSensitiveRead(mockEvent(), {
       entityType: 'User',

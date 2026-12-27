@@ -76,7 +76,6 @@ jobs:
     outputs:
       test-layers: ${{ steps.build-matrix.outputs.test-layers }}
       db-layers: ${{ steps.build-matrix.outputs.db-layers }}
-      neo4j-layers: ${{ steps.build-matrix.outputs.neo4j-layers }}
       run-tests: ${{ steps.build-matrix.outputs.run-tests }}
       build-required: ${{ steps.build-matrix.outputs.build-required }}
     steps:
@@ -121,6 +120,7 @@ jobs:
             integration:
               - 'server/**'
               - 'types/**'
+              - 'schema/**'
               - 'test/integration/**'
             server-api:
               - 'server/api/**'
@@ -151,9 +151,6 @@ jobs:
               - 'server/utils/**'
               - 'types/**'
               - 'test/server/middleware/**'
-            schema:
-              - 'schema/**'
-              - 'test/schema/**'
             app-unit:
               - 'app/**'
               - 'types/**'
@@ -169,12 +166,10 @@ jobs:
           # Layer names map to npm scripts: server-api → test:server:api.
           # Together they cover every spec under test/ except test/integration
           # (its own layer) — keep this list in sync when adding a test directory.
-          ALL_LAYERS='["integration","server-api","server-services","server-repositories","server-utils","server-middleware","schema","app-unit","app-e2e"]'
+          ALL_LAYERS='["integration","server-api","server-services","server-repositories","server-utils","server-middleware","app-unit","app-e2e"]'
 
-          # Only these layers use a database; the rest skip the service containers.
-          # Neo4j is just for the retired repositories and migrations (ADR-0009).
+          # Only these layers use a database; the rest skip the service container.
           echo 'db-layers=["integration","server-repositories","app-e2e"]' >> $GITHUB_OUTPUT
-          echo 'neo4j-layers=["integration","server-repositories","schema"]' >> $GITHUB_OUTPUT
 
           # Config changes (package.json, vitest.config.ts, etc.) could break anything — run all layers
           if [[ '${{ steps.filter.outputs.config }}' == 'true' ]]; then
@@ -216,24 +211,8 @@ jobs:
         test-layer: ${{ fromJson(needs.detect-changes.outputs.test-layers) }}
 
     services:
-      neo4j:
-        # An empty image skips the container, so layers that never touch the
-        # database don't wait for Neo4j to start.
-        image: ${{ contains(fromJson(needs.detect-changes.outputs.neo4j-layers), matrix.test-layer) && 'neo4j:5.26-community' || '' }}
-        env:
-          NEO4J_AUTH: neo4j/testpassword
-          NEO4J_PLUGINS: '["apoc"]'
-          NEO4J_dbms_security_procedures_unrestricted: apoc.*
-        ports:
-          - 7474:7474
-          - 7687:7687
-        options: >-
-          --health-cmd "cypher-shell -u neo4j -p testpassword 'RETURN 1'"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-          --health-start-period 30s
       postgres:
+        # An empty image skips the container for layers that never touch the database.
         image: ${{ contains(fromJson(needs.detect-changes.outputs.db-layers), matrix.test-layer) && 'postgres:17' || '' }}
         env:
           POSTGRES_USER: polaris
@@ -267,10 +246,6 @@ jobs:
         if: matrix.test-layer == 'app-e2e'
         run: npx playwright install chromium --with-deps
 
-      - name: Neo4j setup
-        if: contains(fromJson(needs.detect-changes.outputs.neo4j-layers), matrix.test-layer)
-        uses: ./.github/actions/neo4j-setup
-
       - name: Migrate and seed Postgres
         if: matrix.test-layer == 'app-e2e' || matrix.test-layer == 'integration'
         run: npm run db:migrate && npm run seed
@@ -300,9 +275,6 @@ jobs:
       - name: Run ${{ matrix.test-layer }} tests with coverage
         run: npm run test:$(echo '${{ matrix.test-layer }}' | tr '-' ':') -- --coverage
         env:
-          NEO4J_URI: bolt://localhost:7687
-          NEO4J_USERNAME: neo4j
-          NEO4J_PASSWORD: testpassword
           NUXT_TEST_BASE_URL: http://localhost:3000
           DATABASE_TEST_URL: postgres://polaris:testpassword@localhost:5432/polaris_test
 

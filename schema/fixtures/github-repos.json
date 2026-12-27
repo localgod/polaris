@@ -14,7 +14,7 @@
       },
       "repository": {
         "name": "polaris",
-        "description": "Enterprise technology catalog built with Nuxt 4 and Neo4j graph database",
+        "description": "Enterprise technology catalog built with Nuxt 4 and PostgreSQL",
         "isPublic": true,
         "requiresAuth": false,
         "scmType": "git",

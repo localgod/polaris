@@ -10,7 +10,8 @@ server/
 ├── services/               # Service Layer - Business logic
 ├── repositories/           # Repository Layer - Data access
 ├── database/
-│   └── queries/           # Cypher query files (.cypher)
+│   ├── schema/            # Table definitions (Drizzle)
+│   └── migrations/        # Generated SQL migrations
 ├── utils/                 # Auto-imported utilities
 ├── plugins/               # Server plugins (lifecycle hooks)
 ├── schemas/               # JSON schemas for SBOM validation
@@ -102,9 +103,6 @@ export class TechnologyRepository extends BaseRepository {
 
 - `schema/` defines the tables, one file per domain
 - `migrations/` holds the SQL generated from them with `npm run db:generate`
-
-`repositories/neo4j/` and `database/queries/` belong to the former Neo4j database and are unused
-([ADR-0009](../docs/architecture/decisions/0009-migrate-to-postgresql.md)).
 
 ## Utilities (`/utils`)
 
@@ -300,7 +298,6 @@ Yes **Complete** - All 25 API endpoints migrated to 3-layer architecture
 - **Endpoints**: 51 API route handlers
 - **Services**: 12 service classes
 - **Repositories**: 12 repository classes (+ BaseRepository)
-- **Query Files**: 51 external Cypher files
 
 ## API Authentication
 

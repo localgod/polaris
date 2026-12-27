@@ -17,7 +17,7 @@ npm run typecheck         # nuxt typecheck (vue-tsc) — clean; blocking in CI
 npm run test              # All unit tests (excludes integration)
 npm run test:server:api   # API handler tests (no DB, ~10ms each)
 npm run test:server:services  # Service layer tests (no DB)
-npm run test:server:repositories  # Repository tests (requires Postgres; the retired ones Neo4j)
+npm run test:server:repositories  # Repository tests (requires Postgres)
 npm run test:app          # Frontend component/composable/e2e tests
 npm run test:integration  # Full HTTP integration tests (starts real Nitro server)
 
@@ -28,7 +28,6 @@ npx vitest run test/server/api/components.spec.ts
 npm run db:generate       # Generate a migration from server/database/schema/
 npm run db:migrate        # Apply pending migrations to DATABASE_URL
 npm run seed              # Seed development data
-npm run db:copy -- --dry-run  # Try copying the old Neo4j data into an empty database (ADR-0009)
 
 # Talk to the running dev server (Nuxt CLI v4)
 npx nuxt task list                        # List the Nitro tasks the server exposes
@@ -59,14 +58,6 @@ When writing queries:
 - Use the helpers in `base.repository.ts`: `orderByFrom` for client-chosen sorting, `containsText` for search, `anyId` for id lists, `chunk` for bulk inserts, `asUuid` for ids from URLs.
 - In a single-table select, Drizzle drops the table prefix from columns inside `sql` in the selection. Write `"table"."id"` by hand in correlated subqueries there.
 - Write audit entries with `auditBestEffort`, so that a failure doesn't undo the change.
-
-### Retired Neo4j code
-
-The application moved from Neo4j to PostgreSQL (`docs/architecture/decisions/0009-migrate-to-postgresql.md`). The following is unused by the application. It stays until the rollback window has passed, so don't extend it:
-
-- `server/repositories/neo4j/`, `server/database/queries/`, `server/utils/neo4j.ts`, `server/utils/query-loader.ts`
-- `schema/migrations/` and the `npm run migrate:*` scripts
-- `test/server/repositories/neo4j/`, `test/schema/` and the `.feature` specs in `test/integration/`
 
 ### Response Conventions
 

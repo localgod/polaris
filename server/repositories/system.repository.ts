@@ -338,8 +338,8 @@ export class SystemRepository extends BaseRepository {
   }
 
   /**
-   * The second argument is Cypher, so it is ignored: params.changedFields
-   * names the same fields. It can be dropped after the cutover.
+   * The second argument is left over from Neo4j and is ignored:
+   * params.changedFields names the same fields.
    */
   async updatePatch(name: string, _setClauses: string[], params: Record<string, unknown>): Promise<unknown | null> {
     const fields = params.changedFields as string[]
