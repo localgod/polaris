@@ -72,6 +72,9 @@ export default NuxtAuthHandler({
     GithubProvider.default({
       clientId: process.env.GITHUB_CLIENT_ID || '',
       clientSecret: process.env.GITHUB_CLIENT_SECRET || '',
+      // GitHub sends `iss` in the callback, and sign-in fails if it doesn't match this.
+      // next-auth sets it itself from 4.24.14.
+      issuer: 'https://github.com/login/oauth',
       authorization: {
         params: { scope: 'read:user user:email repo read:org' }
       }
