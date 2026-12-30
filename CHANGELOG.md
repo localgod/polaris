@@ -19,6 +19,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.6.241] - 2026-12-30
+
+## What's Changed
+
+* fix(deps): bring the lock file back in sync @localgod (#1145)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.240...v0.6.241
+
+## [0.6.240] - 2026-12-30
+
+## What's Changed
+
+* ci: trigger the infra deploy with a narrower token @localgod (#1143)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.239...v0.6.240
+
+## [0.6.239] - 2026-12-29
+
+## What's Changed
+
+## 🔧 Maintenance
+
+* chore(deps)(deps): bump node-forge from 1.4.4 to 1.5.0 @[dependabot[bot]](https://github.com/apps/dependabot) (#1141)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.238...v0.6.239
+
+## [0.6.238] - 2026-12-27
+
+## What's Changed
+
+* chore(db): remove the retired Neo4j code @localgod (#1138)
+
+## 🔧 Maintenance
+
+* chore: release v0.6.237 @[github-actions[bot]](https://github.com/apps/github-actions) (#1137)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.237...v0.6.238
+
 ## [0.6.237] - 2026-12-27
 
 ## What's Changed
