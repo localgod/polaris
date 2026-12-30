@@ -107,10 +107,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Send repository_dispatch
+      - name: Run the Deploy workflow
         env:
-          GH_TOKEN: ${{ secrets.INFRA_DISPATCH_TOKEN }}
-        run: |
-          gh api repos/localgod/infra/dispatches \
-            -f event_type=polaris-published \
-            -f "client_payload[sha]=${{ github.sha }}"
+          GH_TOKEN: ${{ secrets.INFRA_DEPLOY_TOKEN }}
+        run: gh api repos/localgod/infra/actions/workflows/deploy.yml/dispatches -f ref=main
