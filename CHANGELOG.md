@@ -19,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.6.242] - 2027-01-02
+
+## What's Changed
+
+## 🔧 Maintenance
+
+* chore(deps)(deps): bump @isaacs/nonrecursive-glob-match from 1.1.0 to 1.1.15 @[dependabot[bot]](https://github.com/apps/dependabot) (#1147)
+* chore: release v0.6.241 @[github-actions[bot]](https://github.com/apps/github-actions) (#1146)
+
+**Full Changelog**: https://github.com/localgod/polaris/compare/v0.6.241...v0.6.242
+
 ## [0.6.241] - 2026-12-30
 
 ## What's Changed
